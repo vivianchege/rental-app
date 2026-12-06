@@ -1,7 +1,7 @@
 const LATEST_RELEASE_URL =
   'https://api.github.com/repos/vivianchege/rental-app/releases/latest';
 const RAW_UPDATE_MANIFEST_URL =
-  'https://github.com/vivianchege/rental-app/raw/refs/heads/main/app-update.json';
+  'https://raw.githubusercontent.com/vivianchege/rental-app/refs/heads/main/app-update.json';
 const REPOSITORY_PATH = ['vivianchege', 'rental-app'];
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const VERSION_RE =

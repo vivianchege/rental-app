@@ -1,0 +1,16 @@
+{
+  "version": "5",
+  "specifiers": {
+    "npm:jose@6.2.16": "6.2.16"
+  },
+  "npm": {
+    "jose@6.2.16": {
+      "integrity": "sha512-4LSJpbuBuPdGrONCdZUy0xnxtLf8eEz+EY0SMXdHQEBU7bgUHDVblU/JAjryv3wID9/LK7/YuwFwq+AQNfMscQ=="
+    }
+  },
+  "workspace": {
+    "dependencies": [
+      "npm:jose@6.2.16"
+    ]
+  }
+}

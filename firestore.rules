@@ -111,7 +111,13 @@ service cloud.firestore {
         exists(tenantCyclePath) &&
         get(tenantCyclePath).data.tenantId == paymentData.tenantId &&
         get(tenantCyclePath).data.cycleId == paymentData.cycleId &&
+        tenantBillChargesEnteredForPayment(paymentData, get(tenantCyclePath).data) &&
         sameWorkspace(get(tenantCyclePath).data);
+    }
+
+    function tenantBillChargesEnteredForPayment(paymentData, tenantCycleData) {
+      return !paymentData.cycleId.matches('^backfill-.*$') ||
+        (('chargesManuallyEntered' in tenantCycleData) && tenantCycleData.chargesManuallyEntered == true);
     }
 
     function paymentCycleAllowsLandlord(appId, paymentData) {
@@ -127,6 +133,7 @@ service cloud.firestore {
         existsAfter(tenantCyclePath) &&
         getAfter(tenantCyclePath).data.tenantId == paymentData.tenantId &&
         getAfter(tenantCyclePath).data.cycleId == paymentData.cycleId &&
+        tenantBillChargesEnteredForPayment(paymentData, getAfter(tenantCyclePath).data) &&
         sameWorkspace(getAfter(tenantCyclePath).data);
     }
 
@@ -191,7 +198,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'tenantId', 'cycleId', 'tenantName', 'houseId', 'expectedRent', 'expectedWater',
-          'paidRent', 'paidWater', 'status', 'createdAt', 'workspaceId', 'createdBy', 'updatedBy', 'updatedAt'
+          'paidRent', 'paidWater', 'status', 'createdAt', 'workspaceId', 'createdBy', 'updatedBy', 'updatedAt', 'chargesManuallyEntered'
         ]) &&
         data.tenantId is string && data.tenantId.size() > 0 && data.tenantId.size() <= 128 &&
         data.cycleId is string && data.cycleId.size() > 0 && data.cycleId.size() <= 128 &&
@@ -206,6 +213,7 @@ service cloud.firestore {
         data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 40 &&
         data.workspaceId is string && data.workspaceId.size() > 0 && data.workspaceId.size() <= 120 &&
         data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128 &&
+        (!('chargesManuallyEntered' in data) || data.chargesManuallyEntered is bool) &&
         (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128)) &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 40));
     }
@@ -385,7 +393,7 @@ service cloud.firestore {
         get(tenantCyclePath).data.paidWater >= 0 && get(tenantCyclePath).data.paidWater <= data.currentExpectedWater &&
         data.requestedExpectedRent >= get(tenantCyclePath).data.paidRent &&
         data.requestedExpectedWater >= get(tenantCyclePath).data.paidWater &&
-        get(tenantCyclePath).data.status in ['CLEARED', 'ARREARS'] &&
+        get(tenantCyclePath).data.status in ['OPEN', 'CLEARED', 'ARREARS'] &&
         (!('workspaceId' in get(tenantCyclePath).data) || get(tenantCyclePath).data.workspaceId == data.workspaceId) &&
         (sameWorkspace(get(tenantCyclePath).data) || (isLegacyManager() && legacyRecord(get(tenantCyclePath).data)));
     }
@@ -487,7 +495,7 @@ service cloud.firestore {
         bill.paidWater >= 0 && bill.paidWater <= bill.expectedWater &&
         data.requestedExpectedRent >= bill.paidRent &&
         data.requestedExpectedWater >= bill.paidWater &&
-        bill.status in ['CLEARED', 'ARREARS'] &&
+        bill.status in ['OPEN', 'CLEARED', 'ARREARS'] &&
         (!('workspaceId' in bill) || bill.workspaceId == data.workspaceId);
     }
 
@@ -496,6 +504,7 @@ service cloud.firestore {
         afterBill.tenantName == beforeBill.tenantName && afterBill.houseId == data.houseId &&
         afterBill.expectedRent == data.requestedExpectedRent &&
         afterBill.expectedWater == data.requestedExpectedWater &&
+        ('chargesManuallyEntered' in afterBill) && afterBill.chargesManuallyEntered == true &&
         afterBill.paidRent == beforeBill.paidRent && afterBill.paidWater == beforeBill.paidWater &&
         closedTenantCycleStatusMatchesBalances(afterBill) &&
         afterBill.updatedBy == request.auth.uid &&
@@ -503,7 +512,7 @@ service cloud.firestore {
         afterBill.workspaceId == data.workspaceId &&
         afterBill.diff(beforeBill).affectedKeys().hasAll(['expectedRent', 'expectedWater']) &&
         afterBill.diff(beforeBill).affectedKeys().hasOnly([
-          'expectedRent', 'expectedWater', 'status', 'updatedBy', 'updatedAt', 'workspaceId'
+          'expectedRent', 'expectedWater', 'status', 'updatedBy', 'updatedAt', 'workspaceId', 'chargesManuallyEntered'
         ]);
     }
 
@@ -668,8 +677,9 @@ service cloud.firestore {
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 40)) &&
         tenantCycleParentIsClosed(appId, data) &&
         data.diff(resource.data).affectedKeys().hasOnly([
-          'expectedRent', 'expectedWater', 'status', 'updatedBy', 'updatedAt'
+          'expectedRent', 'expectedWater', 'status', 'updatedBy', 'updatedAt', 'chargesManuallyEntered'
         ]) &&
+        (!('chargesManuallyEntered' in data) || data.chargesManuallyEntered == true) &&
         closedTenantCycleStatusMatchesBalances(data);
     }
 

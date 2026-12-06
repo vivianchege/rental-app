@@ -21,7 +21,10 @@ import { APP_IDLE_TIMEOUT_MS, formatLockoutDuration, getCurrentTimestamp, getNex
 import { firebaseClientConfig } from './lib/firebaseClientConfig.js';
 import { probeInternetAccess } from './lib/connectivity.js';
 import { checkForAppUpdate, normalizeInstalledVersion } from './lib/releaseUpdates.js';
-import { getTenantCycleArrears, summarizeTenantArrears } from './lib/tenantBalances.js';
+import { deduplicateTenantCycleRecords, getTenantCycleArrears, isUnenteredBackfillBill, summarizeTenantArrears, summarizeTenantPaidTotals, sumActiveTenantArrears, sumActiveTenantWaterPaid } from './lib/tenantBalances.js';
+import { getCycleWaterPeriod } from './lib/billingPeriods.js';
+import { resolveAssistantActions } from './lib/assistantActions.js';
+import { sortRecordsByHouseNumber } from './lib/tenantSorting.js';
 import { NativeAppUpdater } from './lib/nativeAppUpdater.js';
 import { callRentalFunction } from './lib/supabaseFunctions.js';
 
@@ -1040,22 +1043,62 @@ export default function App() {
   }, [user, role, workspaceId, internetAvailable]);
 
   const activeCycle = useMemo(() => billingCycles.find(cycle => cycle.status === 'OPEN') || null, [billingCycles]);
+  const activeWaterPeriod = getCycleWaterPeriod(activeCycle);
   const selectedPaymentCycle = billingCycles.find(cycle => cycle.id === selectedPaymentCycleId) || activeCycle;
+  const selectedPaymentWaterPeriod = getCycleWaterPeriod(selectedPaymentCycle);
   const selectedPaymentTenantCycle = selectedTenant && selectedPaymentCycle
     ? tenantCycles.find(cycle => cycle.tenantId === selectedTenant.id && cycle.cycleId === selectedPaymentCycle.id) || null
     : null;
   const viewedCycle = selectedDashboardCycleId === 'ACTIVE'
     ? activeCycle
     : billingCycles.find(cycle => cycle.id === selectedDashboardCycleId) || activeCycle;
+  const viewedWaterPeriod = getCycleWaterPeriod(viewedCycle);
   const selectBillingCycleView = (cycleId) => {
     setSelectedDashboardCycleId(cycleId);
     const cycle = cycleId === 'ACTIVE' ? activeCycle : billingCycles.find(item => item.id === cycleId);
     if (cycle) setPaymentMonthFilter(`${cycle.year}-${String(Number(cycle.monthIndex) + 1).padStart(2, '0')}`);
   };
+  const openAssistantAction = (action) => {
+    if (action.type === 'tenant-bills') {
+      const tenant = tenants.find(item => item.id === action.tenantId && item.status !== 'ARCHIVED' && !item.archivedAt);
+      if (!tenant) return;
+      setActiveTab('tenants');
+      setSelectedTenantForDetails(tenant);
+      return;
+    }
+
+    if (action.type === 'billing') {
+      setSelectedDashboardCycleId('ACTIVE');
+      setActiveTab('billing');
+      return;
+    }
+
+    if (action.type === 'utilities') {
+      setActiveTab('utilities');
+      return;
+    }
+
+    if (['septic', 'garbage', 'repairs'].includes(action.type)) {
+      setActiveTab('repairs');
+      const targetId = action.type === 'septic' ? 'septic-removal-logs'
+        : action.type === 'garbage' ? 'garbage-collection-logs' : 'house-repair-logs';
+      window.setTimeout(() => document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 150);
+    }
+  };
   const isHistoricalCycleView = Boolean(viewedCycle && viewedCycle.id !== activeCycle?.id);
-  const viewedCycleTenantCycles = useMemo(() => tenantCycles
-    .filter(cycle => cycle.cycleId === viewedCycle?.id)
-    .sort((left, right) => compareNatural(left.tenantName, right.tenantName)), [tenantCycles, viewedCycle]);
+  const viewedCycleTenantCycles = useMemo(() => {
+    const cycleBills = tenantCycles.filter(cycle => cycle.cycleId === viewedCycle?.id);
+    return sortRecordsByHouseNumber(cycleBills, houses, 'tenantName');
+  }, [tenantCycles, viewedCycle, houses]);
+  const viewedWaterTotals = viewedCycleTenantCycles.reduce((totals, bill) => {
+    const billEntryRequired = isUnenteredBackfillBill(bill);
+    const arrears = getTenantCycleArrears(bill);
+    return {
+      billed: totals.billed + (billEntryRequired ? 0 : Math.max(0, Number(bill.expectedWater) || 0)),
+      paid: totals.paid + Math.max(0, Number(bill.paidWater) || 0),
+      owed: totals.owed + (billEntryRequired ? 0 : arrears.waterDue),
+    };
+  }, { billed: 0, paid: 0, owed: 0 });
   const activeTenants = useMemo(() => tenants.filter(t => t.status !== 'ARCHIVED' && !t.archivedAt), [tenants]);
   const visibleTenantChangeRequests = useMemo(() => tenantChangeRequests
     .filter(request => isLandlord
@@ -1071,26 +1114,35 @@ export default function App() {
   ), [tenantCycles, activeCycle]);
   const tenantArrearsById = useMemo(() => summarizeTenantArrears(
     tenantCycles,
-    activeTenants.map(tenant => tenant.id),
-  ), [activeTenants, tenantCycles]);
-  const allTenantArrears = useMemo(() => [...tenantArrearsById.values()].reduce((totals, arrears) => ({
-    rent: totals.rent + arrears.rent,
-    water: totals.water + arrears.water,
-    total: totals.total + arrears.total,
-    recordedMonths: totals.recordedMonths + arrears.recordedMonths,
-  }), { rent: 0, water: 0, total: 0, recordedMonths: 0 }), [tenantArrearsById]);
+    tenants.map(tenant => tenant.id),
+  ), [tenants, tenantCycles]);
+  const tenantPaidTotalsById = useMemo(() => summarizeTenantPaidTotals(
+    tenantCycles,
+    tenants.map(tenant => tenant.id),
+  ), [tenants, tenantCycles]);
+  const allTenantArrears = sumActiveTenantArrears(tenants, tenantArrearsById);
+  const allTenantWaterPaid = sumActiveTenantWaterPaid(tenants, tenantPaidTotalsById);
   const billingCycleById = useMemo(() => new Map(billingCycles.map(cycle => [cycle.id, cycle])), [billingCycles]);
   const billingCycleOrder = useMemo(() => new Map(billingCycles.map((cycle, index) => [cycle.id, index])), [billingCycles]);
   const selectedTenantBillHistory = useMemo(() => {
     const selectedTenantId = selectedTenantForDetails?.id;
     if (!selectedTenantId) return [];
-    return tenantCycles
-      .filter(cycleTenant => cycleTenant.tenantId === selectedTenantId)
-      .map(cycleTenant => ({
-        ...cycleTenant,
-        billingCycle: billingCycleById.get(cycleTenant.cycleId) || null,
-        ...getTenantCycleArrears(cycleTenant),
-      }))
+    return deduplicateTenantCycleRecords(tenantCycles
+      .filter(cycleTenant => cycleTenant.tenantId === selectedTenantId))
+      .map(cycleTenant => {
+        const billEntryRequired = isUnenteredBackfillBill(cycleTenant);
+        const arrears = getTenantCycleArrears(cycleTenant);
+        return {
+          ...cycleTenant,
+          expectedRent: billEntryRequired ? 0 : cycleTenant.expectedRent,
+          expectedWater: billEntryRequired ? 0 : cycleTenant.expectedWater,
+          billingCycle: billingCycleById.get(cycleTenant.cycleId) || null,
+          billEntryRequired,
+          rentDue: billEntryRequired ? 0 : arrears.rentDue,
+          waterDue: billEntryRequired ? 0 : arrears.waterDue,
+          totalDue: billEntryRequired ? 0 : arrears.totalDue,
+        };
+      })
       .sort((left, right) => (
         (billingCycleOrder.get(left.cycleId) ?? Number.MAX_SAFE_INTEGER) -
         (billingCycleOrder.get(right.cycleId) ?? Number.MAX_SAFE_INTEGER)
@@ -1099,6 +1151,9 @@ export default function App() {
   const selectedTenantArrears = selectedTenantForDetails
     ? tenantArrearsById.get(selectedTenantForDetails.id) || { rent: 0, water: 0, total: 0, recordedMonths: 0 }
     : { rent: 0, water: 0, total: 0, recordedMonths: 0 };
+  const selectedTenantPaidTotals = selectedTenantForDetails
+    ? tenantPaidTotalsById.get(selectedTenantForDetails.id) || { rentBilled: 0, waterBilled: 0, rentPaid: 0, waterPaid: 0 }
+    : { rentBilled: 0, waterBilled: 0, rentPaid: 0, waterPaid: 0 };
   const selectedTenantCycle = selectedTenant ? activeTenantCycles.get(selectedTenant.id) : null;
   const selectedDetailHouse = selectedTenantForDetails
     ? houses.find(house => house.id === selectedTenantForDetails.houseId)
@@ -2041,6 +2096,7 @@ export default function App() {
           transaction.update(cycleTenantRef, {
             expectedRent,
             expectedWater,
+            chargesManuallyEntered: true,
             status: finalizeTenantCycle(updated).status,
             ...makeRecordMetadata(user, true),
             updatedAt: now,
@@ -2214,6 +2270,9 @@ export default function App() {
       }
       const cycleTenant = selectedPaymentTenantCycle;
       if (!cycleTenant) throw new Error('This tenant has no bill in the selected month yet.');
+      if (isUnenteredBackfillBill(cycleTenant)) {
+        throw new Error('The landlord must enter and save this past month’s rent and water bill before a payment can be recorded.');
+      }
 
       const formData = new FormData(e.target);
       const amount = parseMoney(formData.get('amount'));
@@ -2263,6 +2322,9 @@ export default function App() {
         const currentCycleTenant = cycleTenantSnapshot.data();
         if (currentCycleTenant.tenantId !== selectedTenant.id || currentCycleTenant.cycleId !== paymentCycle.id) {
           throw new Error('This tenant billing record does not match the selected cycle.');
+        }
+        if (isUnenteredBackfillBill(currentCycleTenant)) {
+          throw new Error('The landlord must enter and save this past month’s rent and water bill before a payment can be recorded.');
         }
         const allocation = allocatePayment(
           amount,
@@ -2638,6 +2700,7 @@ export default function App() {
         transaction.update(cycleTenantRef, {
           expectedRent,
           expectedWater,
+          chargesManuallyEntered: true,
           status: finalizeTenantCycle(next).status,
           updatedBy: user.uid,
         });
@@ -2774,8 +2837,8 @@ export default function App() {
         tenant,
         house: houses.find(house => house.id === tenant.houseId),
       }));
-      if (tenantHousing.some(({ house }) => !house || !Number.isFinite(Number(house.rent)))) {
-        throw new Error('Every active tenant needs an assigned property with a valid rent before a past month can be created.');
+      if (tenantHousing.some(({ house }) => !house)) {
+        throw new Error('Every active tenant needs an assigned property before a past month can be created.');
       }
       if (tenantHousing.length + 1 > 500) throw new Error('There are too many tenant records to create this past month in one safe operation.');
 
@@ -2799,21 +2862,21 @@ export default function App() {
       };
       const batch = writeBatch(db);
       batch.set(cycleRef, cycleData);
-      tenantHousing.forEach(({ tenant, house }) => {
+      tenantHousing.forEach(({ tenant }) => {
         const cycleTenant = {
           tenantId: tenant.id,
           cycleId,
           tenantName: tenant.name,
           houseId: tenant.houseId || '',
-          expectedRent: Number(house.rent || 0),
+          expectedRent: 0,
           expectedWater: 0,
+          chargesManuallyEntered: false,
           paidRent: 0,
           paidWater: 0,
           status: 'OPEN',
           createdAt: openedAt,
           ...makeRecordMetadata(user),
         };
-        cycleTenant.status = finalizeTenantCycle(cycleTenant).status;
         batch.set(documentRef('tenantCycles', tenantCycleDocumentId(tenant.id, cycleId)), cycleTenant);
       });
       await promiseTimeout(batch.commit(), 15000);
@@ -2821,7 +2884,7 @@ export default function App() {
       await writeWorkspaceNotification({ title: 'Past billing month added', message: `${cycleData.month} is available in billing history.`, action: 'HISTORICAL_BILLING_CYCLE_CREATED', entity: 'billing_cycle', entityId: cycleId, cycleId });
       setSelectedDashboardCycleId(cycleId);
       setIsBackfillCycleModalOpen(false);
-      setToastMessage(`${cycleData.month} added to history. Review the rent and water amounts before recording past payments.`);
+      setToastMessage(`${cycleData.month} added with no assumed charges. Enter each tenant’s confirmed rent and water bill before arrears or payments are recorded.`);
     } catch (error) {
       setModalError(error.message || 'Could not add the past billing month.');
     } finally {
@@ -3090,6 +3153,7 @@ export default function App() {
       if (payment.status === 'PENDING') pendingPaymentsCount += 1;
     });
     currentTenantCycles.forEach(cycleTenant => {
+      if (isUnenteredBackfillBill(cycleTenant)) return;
       activeRentArrears += Math.max(0, Number(cycleTenant.expectedRent || 0) - Number(cycleTenant.paidRent || 0));
       activeWaterArrears += Math.max(0, Number(cycleTenant.expectedWater || 0) - Number(cycleTenant.paidWater || 0));
     });
@@ -3138,10 +3202,11 @@ export default function App() {
       const cycleTenantRecords = tenantCycles.filter(cycleTenant => cycleTenant.cycleId === cycle.id);
       return {
         ...cycle,
+        waterServiceMonth: getCycleWaterPeriod(cycle)?.label || 'prior month',
         rentCollected: cyclePaymentsForHistory.reduce((total, payment) => total + Number(payment.appliedRent || 0), 0),
         waterCollected: cyclePaymentsForHistory.reduce((total, payment) => total + Number(payment.appliedWater || 0), 0),
         clearedCount: cycleTenantRecords.filter(cycleTenant => cycleTenant.status === 'CLEARED').length,
-        arrearsCount: cycleTenantRecords.filter(cycleTenant => cycleTenant.status === 'ARREARS').length
+        arrearsCount: cycleTenantRecords.filter(cycleTenant => !isUnenteredBackfillBill(cycleTenant) && cycleTenant.status === 'ARREARS').length
       };
     }), [billingCycles, payments, tenantCycles]);
 
@@ -3167,14 +3232,11 @@ export default function App() {
   }), [activeTenants, houses, normalizedSearch]);
   const filteredRepairs = useMemo(() => repairs.filter(repair => !normalizedSearch || `${repair.description} ${houses.find(h => h.id === repair.houseId)?.name || ''}`.toLowerCase().includes(normalizedSearch)), [repairs, houses, normalizedSearch]);
   const sortedHouses = useMemo(() => [...filteredHouses].sort((a, b) => compareNatural(a.name, b.name)), [filteredHouses]);
-  const sortedTenants = useMemo(() => [...filteredTenants].sort((a, b) => (
-    compareNatural(houseNameById.get(a.houseId), houseNameById.get(b.houseId)) || compareNatural(a.name, b.name)
-  )), [filteredTenants, houseNameById]);
-  const sortedBillingTenants = useMemo(() => [...filteredBillingTenants]
-    .filter(tenant => !focusedBillingTenantId || tenant.id === focusedBillingTenantId)
-    .sort((a, b) => (
-    compareNatural(houseNameById.get(a.houseId), houseNameById.get(b.houseId)) || compareNatural(a.name, b.name)
-  )), [filteredBillingTenants, houseNameById, focusedBillingTenantId]);
+  const sortedTenants = useMemo(() => sortRecordsByHouseNumber(filteredTenants, houses), [filteredTenants, houses]);
+  const sortedBillingTenants = useMemo(() => sortRecordsByHouseNumber(
+    filteredBillingTenants.filter(tenant => !focusedBillingTenantId || tenant.id === focusedBillingTenantId),
+    houses,
+  ), [filteredBillingTenants, houses, focusedBillingTenantId]);
   const sortedPayments = useMemo(() => [...filteredPayments].sort((a, b) => (
     compareNatural(houseNameById.get(tenantById.get(a.tenantId)?.houseId), houseNameById.get(tenantById.get(b.tenantId)?.houseId)) ||
     (new Date(b.date) - new Date(a.date))
@@ -3551,7 +3613,34 @@ export default function App() {
                   {!assistantHistoryPending && assistantMessages.length === 0 && <div className="mx-auto max-w-xl py-10 text-center"><img src={RUIRU_LOGO_SRC} alt="" className="mx-auto h-11 w-11 rounded-xl object-cover"/><p className={`mt-3 font-semibold ${theme === 'dark' ? 'text-slate-100' : 'text-gray-800'}`}>What would you like to understand?</p><p className="mt-1 text-sm text-gray-500">The assistant can summarize records and help you find useful patterns. It cannot change rental records.</p><div className="mt-5 flex flex-wrap justify-center gap-2">{(isLandlord ? ['Summarize rent collected over the past 3 months', 'What has the manager done recently?', 'Which tenants have the largest balances?'] : ['Who still has a balance this month?', 'Summarize the last closed month', 'Which maintenance issues are still open?']).map(suggestion => <button key={suggestion} type="button" onClick={() => setAssistantInput(suggestion)} className={`rounded-full border px-3 py-2 text-xs font-medium ${theme === 'dark' ? 'border-[#505050] text-slate-300 hover:bg-[#292929]' : 'border-[#d8d2c8] text-gray-700 hover:bg-[#f3f0e9]'}`}>{suggestion}</button>)}</div></div>}
                   {assistantMessages.map((message, index) => {
                     const isUserMessage = ['user', 'USER'].includes(message.role);
-                    return <div key={message.id || `${message.role}-${index}`} className={`flex ${isUserMessage ? 'justify-end' : 'justify-start'}`}><div className={`max-w-[92%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-6 sm:max-w-[80%] ${isUserMessage ? 'bg-gray-800 text-white' : theme === 'dark' ? 'bg-[#292929] text-slate-100' : 'bg-[#f3f0e9] text-gray-800'}`}>{message.content || message.text || message.answer || ''}{message.attachmentLabel && <p className={`mt-2 flex items-center gap-1.5 text-xs ${isUserMessage ? 'text-white/75' : 'text-gray-500'}`}><Paperclip size={13}/>{message.attachmentLabel}</p>}<p className={`mt-1 text-[10px] ${isUserMessage ? 'text-white/60' : 'text-gray-500'}`}>{isUserMessage ? 'You' : 'Rental assistant'}</p></div></div>;
+                    const previousQuestion = isUserMessage ? '' : assistantMessages
+                      .slice(0, index)
+                      .reverse()
+                      .find(item => ['user', 'USER'].includes(item.role))?.content || '';
+                    const messageActions = isUserMessage ? [] : resolveAssistantActions(
+                      previousQuestion,
+                      message.content || message.text || message.answer || '',
+                      tenants.filter(tenant => tenant.status !== 'ARCHIVED' && !tenant.archivedAt),
+                      [...houses],
+                    );
+                    return (
+                      <div key={message.id || `${message.role}-${index}`} className={`flex ${isUserMessage ? 'justify-end' : 'justify-start'}`}>
+                        <div className={`max-w-[92%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-6 sm:max-w-[80%] ${isUserMessage ? 'bg-gray-800 text-white' : theme === 'dark' ? 'bg-[#292929] text-slate-100' : 'bg-[#f3f0e9] text-gray-800'}`}>
+                          {message.content || message.text || message.answer || ''}
+                          {message.attachmentLabel && <p className={`mt-2 flex items-center gap-1.5 text-xs ${isUserMessage ? 'text-white/75' : 'text-gray-500'}`}><Paperclip size={13}/>{message.attachmentLabel}</p>}
+                          {!isUserMessage && messageActions.length > 0 && (
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              {messageActions.map(action => (
+                                <button key={`${action.type}-${action.tenantId || ''}`} type="button" onClick={() => openAssistantAction(action)} className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-left text-xs font-semibold transition-colors ${theme === 'dark' ? 'border-[#505050] bg-[#1b1b1b] text-slate-200 hover:bg-[#383838]' : 'border-[#d8d2c8] bg-white text-gray-800 hover:bg-[#f3f0e9]'}`}>
+                                  <ArrowUpRight size={13}/>{action.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          <p className={`mt-1 text-[10px] ${isUserMessage ? 'text-white/60' : 'text-gray-500'}`}>{isUserMessage ? 'You' : 'Rental assistant'}</p>
+                        </div>
+                      </div>
+                    );
                   })}
                   {assistantPending && <AssistantLoadingIndicator theme={theme} label={assistantPhotoPending ? 'Analyzing your photo and workspace records.' : 'Reviewing your workspace records.'} />}
                   <div ref={assistantEndRef}/>
@@ -3619,7 +3708,7 @@ export default function App() {
                             <span className={`font-bold ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{cycle.month}</span>
                             <span className="flex flex-wrap gap-x-4 gap-y-1 text-xs font-semibold text-gray-500">
                               <span>Rent {formatKes(cycle.rentCollected)}</span>
-                              <span>Water {formatKes(cycle.waterCollected)}</span>
+                              <span>Water · {cycle.waterServiceMonth} {formatKes(cycle.waterCollected)}</span>
                               <span className="text-emerald-600">{cycle.clearedCount} cleared</span>
                               <span className="text-rose-600">{cycle.arrearsCount} arrears</span>
                             </span>
@@ -3634,27 +3723,27 @@ export default function App() {
                   <section className={`overflow-hidden rounded-2xl border ${theme === 'dark' ? 'border-[#383838] bg-[#1c1c1c]' : 'border-[#e7e1d7] bg-[#fffdf9]'}`}>
                     <div className="border-b border-inherit p-5">
                       <h3 className={`font-semibold ${theme === 'dark' ? 'text-white' : 'text-[#26332d]'}`}>{viewedCycle.month} tenant bills</h3>
-                      <p className="mt-1 text-sm text-gray-500">Set the correct rent and water charges, then record any payments that were missed.</p>
+                      <p className="mt-1 text-sm text-gray-500">Rent is for {viewedCycle.month}; water is for {viewedWaterPeriod?.label || 'the prior month'}. Unentered past bills must be saved before a payment can be logged.</p>
                     </div>
                     <div className="overflow-x-auto">
                       <table className="w-full text-left text-sm">
                         <thead className={theme === 'dark' ? 'bg-[#242424] text-gray-400' : 'bg-[#f1eee7] text-gray-500'}>
-                          <tr><th className="p-3">Tenant</th><th className="p-3">Unit</th><th className="p-3">Rent billed</th><th className="p-3">Water billed</th><th className="p-3">Paid</th><th className="p-3">Actions</th></tr>
+                          <tr><th className="p-3">Tenant</th><th className="p-3">Unit</th><th className="p-3">Rent billed / paid</th><th className="p-3">Water · {viewedWaterPeriod?.label || 'prior month'} billed / paid</th><th className="p-3">Actions</th></tr>
                         </thead>
                         <tbody className="divide-y divide-inherit">
-                          {viewedCycleTenantCycles.length === 0 && <tr><td colSpan="6" className="p-7 text-center text-gray-500">No tenant bills were found for this month.</td></tr>}
+                          {viewedCycleTenantCycles.length === 0 && <tr><td colSpan="5" className="p-7 text-center text-gray-500">No tenant bills were found for this month.</td></tr>}
                           {viewedCycleTenantCycles.map(cycleTenant => {
                             const tenant = tenants.find(record => record.id === cycleTenant.tenantId);
                             const house = houses.find(record => record.id === cycleTenant.houseId);
+                            const billEntryRequired = isUnenteredBackfillBill(cycleTenant);
                             return <tr key={cycleTenant.id}>
                               <td className="p-3 font-medium">{cycleTenant.tenantName}</td>
                               <td className="p-3 text-gray-500">{house?.name || cycleTenant.houseId || '—'}</td>
-                              <td className="p-3">{formatKes(cycleTenant.expectedRent)}</td>
-                              <td className="p-3">{formatKes(cycleTenant.expectedWater)}</td>
-                              <td className="p-3">{formatKes(Number(cycleTenant.paidRent || 0) + Number(cycleTenant.paidWater || 0))}</td>
+                              <td className="p-3">{billEntryRequired ? 'Not entered' : formatKes(cycleTenant.expectedRent)} <span className="text-xs text-gray-500">/ {formatKes(cycleTenant.paidRent)}</span></td>
+                              <td className="p-3">{billEntryRequired ? 'Not entered' : formatKes(cycleTenant.expectedWater)} <span className="text-xs text-gray-500">/ {formatKes(cycleTenant.paidWater)}</span></td>
                               <td className="p-3"><div className="flex flex-wrap gap-2">
-                                <button type="button" onClick={() => { setModalError(''); setSelectedTenantCycleForEdit(cycleTenant); setIsCycleChargeModalOpen(true); }} disabled={isProcessing} className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${theme === 'dark' ? 'border-[#505050] hover:bg-[#292929]' : 'border-[#d8d2c8] text-[#34483b] hover:bg-[#f6f4ef]'}`}>Edit bills</button>
-                                {tenant && <button type="button" onClick={() => { setModalError(''); setSelectedTenant(tenant); setSelectedPaymentCycleId(viewedCycle.id); setIsPaymentModalOpen(true); }} disabled={isProcessing} className="rounded-lg bg-[#2f5542] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#244433]">Log payment</button>}
+                                <button type="button" onClick={() => { setModalError(''); setSelectedTenantCycleForEdit(cycleTenant); setIsCycleChargeModalOpen(true); }} disabled={isProcessing} className={`rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${theme === 'dark' ? 'border-[#505050] hover:bg-[#292929]' : 'border-[#d8d2c8] text-[#34483b] hover:bg-[#f6f4ef]'}`}>{isLandlord ? 'Edit bill' : 'Request correction'}</button>
+                                {isLandlord && tenant && <button type="button" title={billEntryRequired ? 'Enter and save this historical bill before recording a payment' : undefined} onClick={() => { setModalError(''); setSelectedTenant(tenant); setSelectedPaymentCycleId(viewedCycle.id); setIsPaymentModalOpen(true); }} disabled={isProcessing || billEntryRequired} className="rounded-lg bg-[#2f5542] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#244433] disabled:opacity-50">Log payment</button>}
                               </div></td>
                             </tr>;
                           })}
@@ -3670,19 +3759,19 @@ export default function App() {
                     <div className="flex-1">
                       <h4 className="text-rose-500 font-bold">Deficit Alert: RUJWASCO Bill Settle Needed</h4>
                       <p className={`text-sm ${theme === 'dark' ? 'text-rose-400' : 'text-rose-700'}`}>
-                        Collected water payments from tenants total <strong className="font-mono">{formatKes(cycleStats.collectedWaterRev)}</strong>.
+                        Confirmed water payments for {viewedWaterPeriod?.label || 'the prior service month'} total <strong className="font-mono">{formatKes(cycleStats.collectedWaterRev)}</strong>.
                         This is short by <strong className={`font-mono text-lg ${theme === 'dark' ? 'text-rose-500' : 'text-rose-600'}`}>{formatKes(Math.abs(cycleStats.waterReserve))}</strong> to settle the logged invoices of <strong className="font-mono">{formatKes(cycleStats.totalMasterWaterBills)}</strong>.
                       </p>
                     </div>
                   </div>
-                ) : stats.totalWaterBillsSinceReset > 0 ? (
+                ) : cycleStats.totalMasterWaterBills > 0 ? (
                   <div className="bg-emerald-500/10 border border-emerald-500/30 p-4 rounded-xl flex items-center gap-4">
                     <div className={`bg-emerald-500/20 p-3 rounded-full ${theme === 'dark' ? 'text-emerald-500' : 'text-emerald-600'}`}><BellRing size={24}/></div>
                     <div className="flex-1">
                       <h4 className={`font-bold ${theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700'}`}>Water Settle Target Met!</h4>
                       <p className={`text-sm ${theme === 'dark' ? 'text-emerald-500' : 'text-emerald-800'}`}>
-                        The needed water bills of <strong className="font-mono">{formatKes(stats.totalWaterBillsSinceReset)}</strong> are fully accumulated inside the vault!
-                        Current accumulated water funds: <strong className="font-mono">{formatKes(stats.collectedWaterRev)}</strong>. (Remaining Surplus: <strong className="font-mono">{formatKes(stats.waterReserve)}</strong>).
+                        The {viewedWaterPeriod?.label || 'selected service month'} provider bill total of <strong className="font-mono">{formatKes(cycleStats.totalMasterWaterBills)}</strong> is covered by
+                        <strong className="font-mono">{formatKes(cycleStats.collectedWaterRev)}</strong> in confirmed tenant water payments (remaining amount: <strong className="font-mono">{formatKes(cycleStats.waterReserve)}</strong>).
                       </p>
                     </div>
                   </div>
@@ -3692,7 +3781,7 @@ export default function App() {
                     <div className="flex-1">
                       <h4 className={`font-bold ${theme === 'dark' ? 'text-cyan-400' : 'text-cyan-700'}`}>Water Vault Tracker</h4>
                       <p className={`text-sm ${theme === 'dark' ? 'text-cyan-500' : 'text-cyan-800'}`}>
-                        Accumulated water payments inside vault: <strong className="font-mono">{formatKes(cycleStats.collectedWaterRev)}</strong>. Log a master provider bill to evaluate balance limits.
+                        Confirmed tenant water payments for {viewedWaterPeriod?.label || 'the prior service month'}: <strong className="font-mono">{formatKes(cycleStats.collectedWaterRev)}</strong>. Log the matching provider bill to compare the service month.
                       </p>
                     </div>
                   </div>
@@ -3708,9 +3797,9 @@ export default function App() {
                   <div className={`p-6 rounded-2xl border shadow-sm flex flex-col justify-between transition-all duration-300 hover:-translate-y-1 hover:shadow-lg ${theme === 'dark' ? 'bg-cyan-950/20 border-cyan-800' : 'bg-cyan-50/50 border-cyan-200'}`}>
                     <div>
                       <p className={`text-xs font-extrabold uppercase tracking-wide mb-1 flex items-center gap-1 ${theme === 'dark' ? 'text-cyan-400' : 'text-cyan-600'}`}>
-                        <Droplet size={14}/> Water Vault Total
+                        <Droplet size={14}/> Water Vault · Since Reset
                       </p>
-                      <h3 className={`text-2xl font-extrabold ${theme === 'dark' ? 'text-cyan-300' : 'text-cyan-500'}`}>{formatKes(cycleStats.collectedWaterRev)}</h3>
+                      <h3 className={`text-2xl font-extrabold ${theme === 'dark' ? 'text-cyan-300' : 'text-cyan-500'}`}>{formatKes(stats.collectedWaterRev)}</h3>
                     </div>
                     <div className={`mt-3 pt-3 border-t ${theme === 'dark' ? 'border-cyan-900/40' : 'border-cyan-200'}`}>
                       <div className="grid grid-cols-2 gap-2">
@@ -3750,7 +3839,7 @@ export default function App() {
                   <h3 className={`mb-4 text-sm font-black uppercase tracking-widest ${theme === 'dark' ? 'text-slate-300' : 'text-gray-600'}`}>All-Time Summary</h3>
                   <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
                     <div><p className="text-xs font-semibold text-gray-500">Rent collected</p><p className={`mt-1 font-mono text-lg font-black ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{formatKes(stats.collectedRentRev)}</p></div>
-                    <div><p className="text-xs font-semibold text-gray-500">Water collected</p><p className={`mt-1 font-mono text-lg font-black ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{formatKes(stats.collectedWaterRev)}</p></div>
+                    <div><p className="text-xs font-semibold text-gray-500">Water paid · all time</p><p className={`mt-1 font-mono text-lg font-black ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{formatKes(stats.totalWaterCollectedAllTime)}</p></div>
                     <div><p className="text-xs font-semibold text-gray-500">Operations expenses</p><p className={`mt-1 font-mono text-lg font-black ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{formatKes(stats.totalOperatingExpenses)}</p></div>
                     <div><p className="text-xs font-semibold text-gray-500">Excess payments</p><p className={`mt-1 font-mono text-lg font-black ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{formatKes(stats.totalJosephBonus)}</p></div>
                   </div>
@@ -3947,7 +4036,7 @@ export default function App() {
                       <tr>
                         <th className="p-4 font-bold">Tenant Name</th>
                         <th className="p-4 font-bold">House / Unit</th>
-                        <th className="p-4 font-bold hidden sm:table-cell">All-month arrears</th>
+                        <th className="p-4 font-bold hidden sm:table-cell">Rent and water arrears · entered bills</th>
                         <th className="p-4 font-bold text-right">Actions</th>
                       </tr>
                     </thead>
@@ -3957,7 +4046,8 @@ export default function App() {
                       )}
                       {sortedTenants.map(tenant => {
                         const house = houses.find(h => h.id === tenant.houseId);
-                        const allMonthBalance = Number(tenantArrearsById.get(tenant.id)?.total || 0);
+                        const allMonthArrears = tenantArrearsById.get(tenant.id) || { rent: 0, water: 0, total: 0 };
+                        const allMonthBalance = Number(allMonthArrears.total || 0);
                         const owesMoney = allMonthBalance > 0;
                         return (
                           <tr key={tenant.id} className={`transition cursor-pointer ${theme === 'dark' ? 'hover:bg-slate-950/40' : 'hover:bg-[#FDFBF7]'}`} onClick={() => setSelectedTenantForDetails(tenant)}>
@@ -3972,8 +4062,9 @@ export default function App() {
                             }} className={`text-left font-bold underline decoration-transparent underline-offset-4 transition hover:decoration-current ${theme === 'dark' ? 'text-white hover:text-slate-200' : 'text-gray-900 hover:text-gray-700'}`}>{tenant.name}</button></td>
                             <td className={`p-4 font-semibold ${theme === 'dark' ? 'text-slate-300' : 'text-gray-600'}`}>{house?.name || 'Unknown'}</td>
                             <td className="p-4 hidden sm:table-cell">
-                              <span className={`block font-mono font-bold ${owesMoney ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>{formatKes(allMonthBalance)}</span>
-                              <span className="mt-1 block text-[10px] font-medium text-gray-500">{owesMoney ? 'Unpaid across recorded months' : 'No recorded arrears'}</span>
+                              <span className="block text-xs font-semibold text-gray-500">Rent {formatKes(allMonthArrears.rent)} · Water {formatKes(allMonthArrears.water)}</span>
+                              <span className={`mt-1 block font-mono font-bold ${owesMoney ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>Total {formatKes(allMonthBalance)}</span>
+                              <span className="mt-1 block text-[10px] font-medium text-gray-500">Across entered bills</span>
                             </td>
                             <td className="p-4 text-right">
                               <button onClick={(e) => { e.stopPropagation(); setSelectedTenantForDetails(tenant); }} className={`text-xs font-bold px-4 py-2 rounded-lg border transition-colors ${theme === 'dark' ? 'text-gray-300 hover:text-white bg-white/5 border-white/10' : 'text-gray-700 hover:text-gray-900 bg-black/5 border-black/10'}`}>View Profile</button>
@@ -4001,23 +4092,24 @@ export default function App() {
                   </div>
                 </div>
 
-                <section className="grid grid-cols-1 gap-3 md:grid-cols-3" aria-label="Outstanding tenant arrears across recorded billing months">
+                <section className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4" aria-label="Tenant arrears and water payments across entered billing months">
                   {[
-                    ['Rent arrears · all months', allTenantArrears.rent],
-                    ['Water arrears · all months', allTenantArrears.water],
-                    ['Total tenant arrears · all months', allTenantArrears.total],
+                    ['Rent arrears · entered bills', allTenantArrears.rent],
+                    ['Water arrears · entered bills', allTenantArrears.water],
+                    ['Total arrears · entered bills', allTenantArrears.total],
+                    ['Water paid · active tenants · all bills', allTenantWaterPaid],
                   ].map(([label, amount]) => (
                     <div key={label} className={`rounded-xl border p-4 ${theme === 'dark' ? 'border-[#383838] bg-[#1f1f1f]' : 'border-[#e7e1d7] bg-[#fffdf9]'}`}>
                       <p className="text-xs font-semibold text-gray-500">{label}</p>
                       <p className={`mt-1 font-mono text-xl font-bold ${Number(amount) > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>{formatKes(amount)}</p>
-                      <p className="mt-1 text-[11px] text-gray-500">Across {allTenantArrears.recordedMonths} recorded tenant bills</p>
+                      <p className="mt-1 text-[11px] text-gray-500">{label.startsWith('Water paid') ? 'Summed from each saved monthly tenant bill' : `Across ${allTenantArrears.recordedMonths} entered tenant bills`}</p>
                     </div>
                   ))}
                 </section>
 
                 <section className={`rounded-2xl border p-4 ${theme === 'dark' ? 'border-[#383838] bg-[#1f1f1f]' : 'border-[#e7e1d7] bg-[#fffdf9]'}`} aria-labelledby="billing-month-heading">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                    <div><h3 id="billing-month-heading" className={`font-semibold ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>Billing month</h3><p className="mt-1 text-sm text-gray-500">Choose a month to review tenant bills and payment progress.</p></div>
+                    <div><h3 id="billing-month-heading" className={`font-semibold ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>Billing month</h3><p className="mt-1 text-sm text-gray-500">Rent is for {viewedCycle?.month || 'the selected month'}; water is for {viewedWaterPeriod?.label || 'the previous month'}.</p></div>
                     <div className="flex items-center gap-2">
                       <label className="sr-only" htmlFor="billing-month-select">Choose billing month</label>
                       <select id="billing-month-select" value={selectedDashboardCycleId === 'ACTIVE' && !activeCycle ? 'NONE' : selectedDashboardCycleId} onChange={event => selectBillingCycleView(event.target.value)} className={`max-w-64 rounded-lg border px-3 py-2.5 text-sm font-semibold ${theme === 'dark' ? 'border-[#505050] bg-[#111111] text-white' : 'border-[#d8d2c8] bg-white text-gray-900'}`}>
@@ -4030,20 +4122,35 @@ export default function App() {
                   {isHistoricalCycleView && <p className={`mt-3 rounded-lg px-3 py-2 text-sm ${isLandlord ? 'bg-amber-500/10 text-amber-800 dark:text-amber-200' : 'bg-slate-500/10 text-slate-700 dark:text-slate-300'}`}>{isLandlord ? 'Past month selected. You can edit its bill amounts and record missing payments below.' : role === ROLES.MANAGER ? 'Past month selected. Review the records or request a bill correction from the landlord.' : 'Past month selected. This is a read-only view of recorded bills and payments.'}</p>}
                 </section>
 
+                {viewedCycle && <section className={`rounded-2xl border p-4 ${theme === 'dark' ? 'border-cyan-900/60 bg-[#172126]' : 'border-cyan-200 bg-cyan-50/70'}`} aria-label={`Water totals for ${viewedWaterPeriod?.label || 'the prior month'}`}>
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <h3 className={`font-semibold ${theme === 'dark' ? 'text-cyan-100' : 'text-cyan-950'}`}>Water service month · {viewedWaterPeriod?.label || 'prior month'}</h3>
+                    <p className="text-xs text-gray-500">Automatically summed from the selected cycle’s monthly tenant bills</p>
+                  </div>
+                  <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    {[
+                      ['Water billed', viewedWaterTotals.billed],
+                      ['Water paid', viewedWaterTotals.paid],
+                      ['Water still owed', viewedWaterTotals.owed],
+                    ].map(([label, amount]) => <div key={label} className={`rounded-xl border p-3 ${theme === 'dark' ? 'border-cyan-950 bg-[#11191d]' : 'border-cyan-100 bg-white'}`}><p className="text-xs font-semibold text-gray-500">{label}</p><p className="mt-1 font-mono text-lg font-bold">{formatKes(amount)}</p></div>)}
+                  </div>
+                </section>}
+
                 {isHistoricalCycleView && viewedCycle && <section className={`overflow-hidden rounded-2xl border ${theme === 'dark' ? 'border-[#383838] bg-[#1c1c1c]' : 'border-[#e7e1d7] bg-[#fffdf9]'}`}>
-                  <div className="border-b border-inherit p-5"><h3 className={`font-semibold ${theme === 'dark' ? 'text-white' : 'text-[#26332d]'}`}>{viewedCycle.month} tenant bills and payment progress</h3><p className="mt-1 text-sm text-gray-500">Amounts are shown for the selected month. {isLandlord ? 'Only this month’s bill and payment actions will update these records.' : role === ROLES.MANAGER ? 'Managers can ask the landlord to approve a past-month bill correction.' : 'Past-month bills are read-only.'}</p></div>
+                  <div className="border-b border-inherit p-5"><h3 className={`font-semibold ${theme === 'dark' ? 'text-white' : 'text-[#26332d]'}`}>{viewedCycle.month} tenant bills and payment progress</h3><p className="mt-1 text-sm text-gray-500">Rent is billed for {viewedCycle.month}; water is billed for {viewedWaterPeriod?.label || 'the previous month'}. {isLandlord ? 'Only this cycle’s bill and payment actions will update these records.' : role === ROLES.MANAGER ? 'Managers can ask the landlord to approve a past-cycle bill correction.' : 'Past-cycle bills are read-only.'}</p></div>
                   <div className="overflow-x-auto"><table className="w-full min-w-[680px] text-left text-sm">
-                    <thead className={theme === 'dark' ? 'bg-[#242424] text-gray-400' : 'bg-[#f1eee7] text-gray-500'}><tr><th className="p-3">Tenant</th><th className="p-3">Unit</th><th className="p-3">Rent billed / paid</th><th className="p-3">Water billed / paid</th><th className="p-3">Status</th>{(isLandlord || role === ROLES.MANAGER) && <th className="p-3">Actions</th>}</tr></thead>
+                    <thead className={theme === 'dark' ? 'bg-[#242424] text-gray-400' : 'bg-[#f1eee7] text-gray-500'}><tr><th className="p-3">Tenant</th><th className="p-3">Unit</th><th className="p-3">Rent billed / paid</th><th className="p-3">Water · {viewedWaterPeriod?.label || 'prior month'} billed / paid</th><th className="p-3">Status</th>{(isLandlord || role === ROLES.MANAGER) && <th className="p-3">Actions</th>}</tr></thead>
                     <tbody className="divide-y divide-inherit">{viewedCycleTenantCycles.length === 0 && <tr><td colSpan={isLandlord || role === ROLES.MANAGER ? 6 : 5} className="p-7 text-center text-gray-500">No tenant bills were recorded for this month.</td></tr>}
                       {viewedCycleTenantCycles.map(cycleTenant => {
                         const tenant = tenants.find(record => record.id === cycleTenant.tenantId);
                         const house = houses.find(record => record.id === cycleTenant.houseId);
+                        const billEntryRequired = isUnenteredBackfillBill(cycleTenant);
                         return <tr key={cycleTenant.id}>
                           <td className="p-3 font-medium">{cycleTenant.tenantName}</td><td className="p-3 text-gray-500">{house?.name || cycleTenant.houseId || '—'}</td>
-                          <td className="p-3">{formatKes(cycleTenant.expectedRent)} <span className="text-xs text-gray-500">/ {formatKes(cycleTenant.paidRent)}</span></td>
-                          <td className="p-3">{formatKes(cycleTenant.expectedWater)} <span className="text-xs text-gray-500">/ {formatKes(cycleTenant.paidWater)}</span></td>
-                          <td className="p-3"><span className={`rounded-full px-2 py-1 text-xs font-semibold ${cycleTenant.status === 'CLEARED' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'}`}>{cycleTenant.status === 'CLEARED' ? 'Paid' : 'Balance due'}</span></td>
-                          {(isLandlord || role === ROLES.MANAGER) && <td className="p-3"><div className="flex flex-wrap gap-2">{(isLandlord || role === ROLES.MANAGER) && <button type="button" onClick={() => { setModalError(''); setSelectedTenantCycleForEdit(cycleTenant); setIsCycleChargeModalOpen(true); }} disabled={isProcessing} className={`rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${theme === 'dark' ? 'border-[#505050] hover:bg-[#292929]' : 'border-[#d8d2c8] text-[#34483b] hover:bg-[#f6f4ef]'}`}>{isLandlord ? 'Edit bill' : 'Request correction'}</button>}{isLandlord && tenant && <button type="button" onClick={() => { setModalError(''); setSelectedTenant(tenant); setSelectedPaymentCycleId(viewedCycle.id); setIsPaymentModalOpen(true); }} disabled={isProcessing} className="rounded-lg bg-gray-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-gray-900 disabled:opacity-50">Record payment</button>}</div></td>}
+                          <td className="p-3">{billEntryRequired ? 'Not entered' : formatKes(cycleTenant.expectedRent)} <span className="text-xs text-gray-500">/ {formatKes(cycleTenant.paidRent)}</span></td>
+                          <td className="p-3">{billEntryRequired ? 'Not entered' : formatKes(cycleTenant.expectedWater)} <span className="text-xs text-gray-500">/ {formatKes(cycleTenant.paidWater)}</span></td>
+                          <td className="p-3"><span className={`rounded-full px-2 py-1 text-xs font-semibold ${billEntryRequired ? 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' : cycleTenant.status === 'CLEARED' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'}`}>{billEntryRequired ? 'Bill not entered' : cycleTenant.status === 'CLEARED' ? 'Paid' : 'Balance due'}</span></td>
+                          {(isLandlord || role === ROLES.MANAGER) && <td className="p-3"><div className="flex flex-wrap gap-2"><button type="button" onClick={() => { setModalError(''); setSelectedTenantCycleForEdit(cycleTenant); setIsCycleChargeModalOpen(true); }} disabled={isProcessing} className={`rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${theme === 'dark' ? 'border-[#505050] hover:bg-[#292929]' : 'border-[#d8d2c8] text-[#34483b] hover:bg-[#f6f4ef]'}`}>{isLandlord ? 'Edit bill' : 'Request correction'}</button>{isLandlord && tenant && <button type="button" title={billEntryRequired ? 'Enter and save this historical bill before recording a payment' : undefined} onClick={() => { setModalError(''); setSelectedTenant(tenant); setSelectedPaymentCycleId(viewedCycle.id); setIsPaymentModalOpen(true); }} disabled={isProcessing || billEntryRequired} className="rounded-lg bg-gray-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-gray-900 disabled:opacity-50">Record payment</button>}</div></td>}
                         </tr>;
                       })}
                     </tbody>
@@ -4070,7 +4177,9 @@ export default function App() {
                       const cycleTenant = activeTenantCycles.get(tenant.id);
                       const rentBal = Number(cycleTenant?.expectedRent || 0) - Number(cycleTenant?.paidRent || 0);
                       const waterBal = Number(cycleTenant?.expectedWater || 0) - Number(cycleTenant?.paidWater || 0);
-                      const allMonthBalance = Number(tenantArrearsById.get(tenant.id)?.total || 0);
+                      const allMonthArrears = tenantArrearsById.get(tenant.id) || { rent: 0, water: 0, total: 0 };
+                      const allMonthBalance = Number(allMonthArrears.total || 0);
+                      const allMonthWaterPaid = Number(tenantPaidTotalsById.get(tenant.id)?.waterPaid || 0);
                       const tenantRepairs = repairs.filter(r => r.houseId === tenant.houseId && r.status === 'OPEN');
                       const pendingPayments = activeCycle ? payments.filter(p => p.tenantId === tenant.id && p.status === 'PENDING' && p.cycleId === activeCycle.id) : [];
 
@@ -4090,14 +4199,26 @@ export default function App() {
                               <div className={`text-right shrink-0 whitespace-nowrap p-2 rounded-xl border ${theme === 'dark' ? 'bg-white/5 border-white/5' : 'bg-black/5 border-black/5'}`}>
                                 <span className="text-[9px] text-gray-500 font-black uppercase block tracking-widest">Rent Bal · this month</span>
                                 <span className={`text-sm font-black block ${rentBal > 0 ? (theme === 'dark' ? 'text-rose-500' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-500' : 'text-emerald-600')}`}>{formatKes(rentBal)}</span>
-                                <span className="text-[9px] text-gray-500 font-black uppercase block tracking-widest mt-1.5">Water Bal · this month</span>
+                                <span className="text-[9px] text-gray-500 font-black uppercase block tracking-widest mt-1.5">Water Bal · {activeWaterPeriod?.label || 'prior month'}</span>
                                 <span className={`text-sm font-black block ${waterBal > 0 ? (theme === 'dark' ? 'text-rose-500' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-500' : 'text-emerald-600')}`}>{formatKes(waterBal)}</span>
                               </div>
                             </div>
 
-                            <div className={`mb-4 flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 ${theme === 'dark' ? 'border-rose-500/20 bg-rose-500/10' : 'border-rose-200 bg-rose-50'}`}>
-                              <span className={`text-xs font-semibold ${theme === 'dark' ? 'text-slate-300' : 'text-gray-700'}`}>Total arrears · all recorded months</span>
-                              <strong className={`shrink-0 font-mono text-sm ${allMonthBalance > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>{formatKes(allMonthBalance)}</strong>
+                            <div className={`mb-4 rounded-xl border p-3 ${theme === 'dark' ? 'border-rose-500/20 bg-rose-500/10' : 'border-rose-200 bg-rose-50'}`}>
+                              <p className={`mb-2 text-[10px] font-bold uppercase tracking-wider ${theme === 'dark' ? 'text-slate-300' : 'text-gray-700'}`}>Arrears · all entered bills</p>
+                              <div className="grid grid-cols-3 gap-2 text-xs">
+                                {[
+                                  ['Rent', allMonthArrears.rent],
+                                  ['Water', allMonthArrears.water],
+                                  ['Total', allMonthBalance],
+                                ].map(([label, amount]) => (
+                                  <div key={label} className="min-w-0">
+                                    <span className="block text-[9px] font-semibold text-gray-500">{label}</span>
+                                    <strong className={`block truncate font-mono ${Number(amount) > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>{formatKes(amount)}</strong>
+                                  </div>
+                                ))}
+                              </div>
+                              <p className="mt-2 text-[10px] text-gray-500">Water paid across these months: <strong className={theme === 'dark' ? 'text-slate-200' : 'text-gray-800'}>{formatKes(allMonthWaterPaid)}</strong></p>
                             </div>
 
                             {tenantRepairs.length > 0 && (
@@ -4231,7 +4352,12 @@ export default function App() {
             {activeTab === 'utilities' && (
               <div className="space-y-6">
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3"><div><p className="text-sm text-gray-500">Water provider invoices and collection coverage.</p><h3 className={`text-xl font-semibold mt-1 ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>Utilities</h3></div><div className="flex flex-wrap gap-2">{canRecordWater && <button onClick={() => { setModalError(''); setIsWaterBillModalOpen(true); }} disabled={isProcessing} className="rounded-lg bg-[#2f5542] px-4 py-2 text-sm font-semibold text-white hover:bg-[#244433] disabled:opacity-50">Log water bill</button>}{role === ROLES.LANDLORD && <button onClick={handleResetWaterVault} disabled={isProcessing} className={`px-4 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 disabled:opacity-50 ${theme === 'dark' ? 'border-[#505050] text-slate-200 hover:bg-[#292929]' : 'border-[#d8d2c8] text-[#34483b] hover:bg-white'}`}><RotateCcw size={15}/> Reset water vault</button>}</div></div>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3"><div className={`p-4 border rounded-lg ${theme === 'dark' ? 'bg-[#0A0A0A] border-[#262626]' : 'bg-white border-[#E5E5E5]'}`}><p className="text-xs text-gray-500">Tenant water collected</p><p className="text-2xl font-semibold mt-1">{formatKes(stats.collectedWaterRev)}</p></div><div className={`p-4 border rounded-lg ${theme === 'dark' ? 'bg-[#0A0A0A] border-[#262626]' : 'bg-white border-[#E5E5E5]'}`}><p className="text-xs text-gray-500">Provider bills this period</p><p className="text-2xl font-semibold mt-1">{formatKes(stats.totalWaterBillsSinceReset)}</p></div><div className={`p-4 border rounded-lg ${theme === 'dark' ? 'bg-[#0A0A0A] border-[#262626]' : 'bg-white border-[#E5E5E5]'}`}><p className="text-xs text-gray-500">Unallocated reserve</p><p className={`text-2xl font-semibold mt-1 ${stats.waterReserve < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}`}>{formatKes(stats.waterReserve)}</p></div></div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+                  <div className={`rounded-lg border p-4 ${theme === 'dark' ? 'border-[#262626] bg-[#0A0A0A]' : 'border-[#E5E5E5] bg-white'}`}><p className="text-xs text-gray-500">Tenant water collected · since reset</p><p className="mt-1 text-2xl font-semibold">{formatKes(stats.collectedWaterRev)}</p></div>
+                  <div className={`rounded-lg border p-4 ${theme === 'dark' ? 'border-[#262626] bg-[#0A0A0A]' : 'border-[#E5E5E5] bg-white'}`}><p className="text-xs text-gray-500">Tenant water paid · all time</p><p className="mt-1 text-2xl font-semibold">{formatKes(stats.totalWaterCollectedAllTime)}</p></div>
+                  <div className={`rounded-lg border p-4 ${theme === 'dark' ? 'border-[#262626] bg-[#0A0A0A]' : 'border-[#E5E5E5] bg-white'}`}><p className="text-xs text-gray-500">Provider bills · since reset</p><p className="mt-1 text-2xl font-semibold">{formatKes(stats.totalWaterBillsSinceReset)}</p></div>
+                  <div className={`rounded-lg border p-4 ${theme === 'dark' ? 'border-[#262626] bg-[#0A0A0A]' : 'border-[#E5E5E5] bg-white'}`}><p className="text-xs text-gray-500">Unallocated reserve</p><p className={`mt-1 text-2xl font-semibold ${stats.waterReserve < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}`}>{formatKes(stats.waterReserve)}</p></div>
+                </div>
                 <div className={`border rounded-lg overflow-hidden ${theme === 'dark' ? 'bg-[#1c1c1c] border-[#383838]' : 'bg-[#fffdf9] border-[#e7e1d7]'}`}><div className="p-4 border-b border-inherit flex items-center justify-between"><h3 className="font-semibold">Provider bills</h3>{canRecordWater && <button onClick={() => { setModalError(''); setIsWaterBillModalOpen(true); }} className="text-sm font-semibold text-[#2f5542] dark:text-slate-200">Log bill</button>}</div><div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead className={`${theme === 'dark' ? 'bg-[#242424] text-gray-400' : 'bg-[#f1eee7] text-gray-500'}`}><tr><th className="p-3">Billing period</th><th className="p-3">Amount</th><th className="p-3">Recorded</th></tr></thead><tbody className="divide-y divide-inherit">{masterWaterBills.length === 0 ? <tr><td colSpan="3" className="p-8 text-center text-gray-500">No utility bills have been logged yet.</td></tr> : masterWaterBills.map(bill => <tr key={bill.id}><td className="p-3 font-medium">{bill.month}</td><td className="p-3 font-semibold">{formatKes(bill.amount)}</td><td className="p-3 text-gray-500">{bill.date ? new Date(bill.date).toLocaleDateString() : '—'}</td></tr>)}</tbody></table></div></div>
               </div>
             )}
@@ -4287,7 +4413,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className={`rounded-2xl border overflow-hidden shadow-sm ${theme === 'dark' ? 'bg-slate-900 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
+                <div id="house-repair-logs" className={`scroll-mt-24 rounded-2xl border overflow-hidden shadow-sm ${theme === 'dark' ? 'bg-slate-900 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
                   <div className={`p-5 border-b ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#FDFBF7] border-[#E8DFCE]'}`}>
                     <h3 className={`font-bold flex items-center gap-2 text-lg ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}><Wrench size={20}/> House Repairs & Complaints</h3>
                   </div>
@@ -4329,7 +4455,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className={`rounded-2xl border overflow-hidden shadow-sm mt-8 ${theme === 'dark' ? 'bg-slate-900 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
+                <div id="septic-removal-logs" className={`scroll-mt-24 rounded-2xl border overflow-hidden shadow-sm mt-8 ${theme === 'dark' ? 'bg-slate-900 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
                   <div className={`p-5 border-b ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#FDFBF7] border-[#E8DFCE]'}`}>
                     <h3 className={`font-bold flex items-center gap-2 text-lg ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}><Truck size={20}/> Septic Removal Logs</h3>
                   </div>
@@ -4360,7 +4486,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className={`rounded-2xl border overflow-hidden shadow-sm mt-8 ${theme === 'dark' ? 'bg-slate-900 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
+                <div id="garbage-collection-logs" className={`scroll-mt-24 rounded-2xl border overflow-hidden shadow-sm mt-8 ${theme === 'dark' ? 'bg-slate-900 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
                   <div className={`p-5 border-b flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#FDFBF7] border-[#E8DFCE]'}`}>
                     <div>
                       <h3 className={`font-bold flex items-center gap-2 text-lg ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}><Trash2 size={20}/> Garbage Collection</h3>
@@ -4481,7 +4607,7 @@ export default function App() {
                 <label htmlFor="backfill-cycle-year" className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-gray-500">Year</label>
                 <input id="backfill-cycle-year" required type="number" min="2000" max={new Date().getFullYear()} value={backfillCycleYear} onChange={e => setBackfillCycleYear(e.target.value)} className={`w-full rounded-xl border p-3 outline-none focus:border-[#2f5542] ${theme === 'dark' ? 'border-[#505050] bg-[#111111] text-white' : 'border-[#d8d2c8] bg-white text-gray-900'}`} />
               </div>
-              <p className="text-xs leading-5 text-gray-500">Rent starts from the unit’s current rent and water starts at KSh 0. Review each tenant’s historical bill and correct those amounts before adding payments.</p>
+              <p className="text-xs leading-5 text-gray-500">This month starts with no assumed charges. Past rent and water arrears are excluded until you enter and save each tenant’s confirmed bill.</p>
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" disabled={isProcessing} onClick={() => setIsBackfillCycleModalOpen(false)} className={`rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-50 ${theme === 'dark' ? 'text-gray-300 hover:bg-white/5' : 'text-gray-600 hover:bg-black/5'}`}>Cancel</button>
                 <button type="submit" disabled={isProcessing} className="rounded-xl bg-[#2f5542] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#244433] disabled:opacity-50">{isProcessing ? 'Adding…' : 'Add Past Month'}</button>
@@ -4497,19 +4623,23 @@ export default function App() {
             <div className="mb-5 flex items-center justify-between">
               <div>
                 <h3 id="historical-bill-title" className="text-xl font-semibold">{isLandlord ? 'Edit past month bill' : 'Request past month bill correction'}</h3>
-                <p className="mt-1 text-sm text-gray-500">{selectedTenantCycleForEdit.tenantName} · {billingCycles.find(cycle => cycle.id === selectedTenantCycleForEdit.cycleId)?.month}</p>
+                <p className="mt-1 text-sm text-gray-500">
+                  {selectedTenantCycleForEdit.tenantName} · Rent {billingCycles.find(cycle => cycle.id === selectedTenantCycleForEdit.cycleId)?.month}
+                  {' · Water '}{getCycleWaterPeriod(billingCycles.find(cycle => cycle.id === selectedTenantCycleForEdit.cycleId))?.label || 'prior month'}
+                </p>
               </div>
               <button type="button" disabled={isProcessing} onClick={() => setIsCycleChargeModalOpen(false)} className="rounded-lg p-2 text-gray-500 hover:bg-black/5 disabled:opacity-50" aria-label="Close dialog"><X size={20}/></button>
             </div>
             <form key={selectedTenantCycleForEdit.id} onSubmit={handleUpdateClosedCycleCharges} className="space-y-4">
               {modalError && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{modalError}</p>}
+              {isUnenteredBackfillBill(selectedTenantCycleForEdit) && <p className={`rounded-lg border p-3 text-sm ${theme === 'dark' ? 'border-amber-800 bg-amber-950/40 text-amber-200' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>This past bill has not been entered and is excluded from arrears. Enter the confirmed rent and water amounts; saving as landlord will add them to the tenant’s totals.</p>}
               <div>
                 <label htmlFor="historical-rent" className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-gray-500">Rent billed (KES)</label>
-                <input id="historical-rent" name="expectedRent" required type="number" min={selectedTenantCycleForEdit.paidRent || 0} step="0.01" defaultValue={selectedTenantCycleForEdit.expectedRent} className={`w-full rounded-xl border p-3 outline-none focus:border-[#2f5542] ${theme === 'dark' ? 'border-[#505050] bg-[#111111] text-white' : 'border-[#d8d2c8] bg-white text-gray-900'}`} />
+                <input id="historical-rent" name="expectedRent" required type="number" min={selectedTenantCycleForEdit.paidRent || 0} step="0.01" defaultValue={isUnenteredBackfillBill(selectedTenantCycleForEdit) ? '' : selectedTenantCycleForEdit.expectedRent} className={`w-full rounded-xl border p-3 outline-none focus:border-[#2f5542] ${theme === 'dark' ? 'border-[#505050] bg-[#111111] text-white' : 'border-[#d8d2c8] bg-white text-gray-900'}`} />
               </div>
               <div>
-                <label htmlFor="historical-water" className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-gray-500">Water billed (KES)</label>
-                <input id="historical-water" name="expectedWater" required type="number" min={selectedTenantCycleForEdit.paidWater || 0} step="0.01" defaultValue={selectedTenantCycleForEdit.expectedWater} className={`w-full rounded-xl border p-3 outline-none focus:border-[#2f5542] ${theme === 'dark' ? 'border-[#505050] bg-[#111111] text-white' : 'border-[#d8d2c8] bg-white text-gray-900'}`} />
+                <label htmlFor="historical-water" className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-gray-500">Water billed for {getCycleWaterPeriod(billingCycles.find(cycle => cycle.id === selectedTenantCycleForEdit.cycleId))?.label || 'the prior month'} (KES)</label>
+                <input id="historical-water" name="expectedWater" required type="number" min={selectedTenantCycleForEdit.paidWater || 0} step="0.01" defaultValue={isUnenteredBackfillBill(selectedTenantCycleForEdit) ? '' : selectedTenantCycleForEdit.expectedWater} className={`w-full rounded-xl border p-3 outline-none focus:border-[#2f5542] ${theme === 'dark' ? 'border-[#505050] bg-[#111111] text-white' : 'border-[#d8d2c8] bg-white text-gray-900'}`} />
               </div>
               <p className="text-xs leading-5 text-gray-500">The billed amount cannot be set below payments already recorded for that charge. {role === ROLES.MANAGER ? 'Your request will be applied only after the landlord approves it.' : 'Your changes will update this historical bill.'}</p>
               <div className="flex justify-end gap-2 pt-2">
@@ -4724,10 +4854,10 @@ export default function App() {
             </div>
             
             <div className={`p-4 rounded-xl mb-6 text-sm border flex justify-between items-center gap-2 shadow-inner ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-slate-300' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-700'}`}>
-              <div><p className="font-medium">Tenant: <strong className={`text-base block mt-0.5 ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{selectedTenant.name}</strong></p><p className="mt-1 text-[10px] font-semibold text-gray-500">{selectedPaymentCycle?.month || 'No billing cycle'}</p></div>
+              <div><p className="font-medium">Tenant: <strong className={`text-base block mt-0.5 ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{selectedTenant.name}</strong></p><p className="mt-1 text-[10px] font-semibold text-gray-500">Rent · {selectedPaymentCycle?.month || 'No billing cycle'}<br/>Water · {selectedPaymentWaterPeriod?.label || 'prior month'}</p></div>
               <div className="text-right shrink-0 whitespace-nowrap text-xs">
                 <p className="font-medium">Owes Rent: <strong className={`font-bold ${theme === 'dark' ? 'text-rose-500' : 'text-rose-600'}`}>{formatKes(Number(selectedPaymentTenantCycle?.expectedRent || 0) - Number(selectedPaymentTenantCycle?.paidRent || 0))}</strong></p>
-                <p className="font-medium mt-0.5">Owes Water: <strong className={`font-bold ${theme === 'dark' ? 'text-rose-500' : 'text-rose-600'}`}>{formatKes(Number(selectedPaymentTenantCycle?.expectedWater || 0) - Number(selectedPaymentTenantCycle?.paidWater || 0))}</strong></p>
+                <p className="font-medium mt-0.5">Owes Water · {selectedPaymentWaterPeriod?.label || 'prior month'}: <strong className={`font-bold ${theme === 'dark' ? 'text-rose-500' : 'text-rose-600'}`}>{formatKes(Math.max(0, Number(selectedPaymentTenantCycle?.expectedWater || 0) - Number(selectedPaymentTenantCycle?.paidWater || 0)))}</strong></p>
               </div>
             </div>
             
@@ -4776,10 +4906,10 @@ export default function App() {
               <h3 className="text-xl font-bold">Add Monthly Charges</h3>
               <button onClick={() => closeAnyModal(setIsBillingModalOpen)} className={`p-2 rounded-full ${theme === 'dark' ? 'hover:bg-white/5 text-gray-400 hover:text-white' : 'hover:bg-black/5 text-gray-500 hover:text-gray-900'}`}><X/></button>
             </div>
-            <p className="text-xs text-gray-500 font-medium mb-6">Set this tenant’s allocated water share for {activeCycle?.month || 'the open billing cycle'}. This replaces the current share; rent is set from the property unit.</p>
+            <p className="text-xs text-gray-500 font-medium mb-6">Set this tenant’s water share for {activeWaterPeriod?.label || 'the month before this billing cycle'} in the {activeCycle?.month || 'open'} billing cycle. Rent is for the billing cycle month and comes from the property unit.</p>
             <form onSubmit={handleUpdateBills} className="space-y-5">
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Tenant’s Water Share for this Month (KES)</label>
+                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Tenant’s Water Share · {activeWaterPeriod?.label || 'prior month'} (KES)</label>
                 <input required name="waterShare" type="number" min="0" step="0.01" defaultValue={selectedTenantCycle?.expectedWater || 0} className={`w-full border rounded-xl p-3 outline-none focus:ring-2 focus:ring-gray-800 dark:focus:ring-gray-500 font-bold transition-all ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
               </div>
               <button type="submit" disabled={isProcessing} className="w-full bg-gray-800 hover:bg-gray-900 text-white font-bold py-3.5 rounded-xl mt-6 disabled:opacity-50 transition-all shadow-md hover:shadow-lg">
@@ -4905,17 +5035,17 @@ export default function App() {
               <h3 className="text-xl font-bold">Log RUJWASCO Invoice</h3>
               <button onClick={() => closeAnyModal(setIsWaterBillModalOpen)} className={`p-2 rounded-full ${theme === 'dark' ? 'hover:bg-white/5 text-gray-400 hover:text-white' : 'hover:bg-black/5 text-gray-500 hover:text-gray-900'}`}><X/></button>
             </div>
-            <p className="text-xs text-gray-500 font-medium mb-6">Compare tenant collections with actual utility provider invoices.</p>
+            <p className="text-xs text-gray-500 font-medium mb-6">Compare tenant water collected for {activeWaterPeriod?.label || 'the prior month'} with the provider invoice for that service period.</p>
             <form onSubmit={handleLogWaterBill} className="space-y-5">
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Billing Month</label>
-                <input required name="month" type="text" placeholder="e.g. July 2026" className={`w-full border rounded-xl p-3 outline-none focus:ring-2 focus:ring-cyan-600 font-medium text-sm transition-all ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
+                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Water service month</label>
+                <input required name="month" type="text" defaultValue={activeWaterPeriod?.label || ''} placeholder="e.g. November 2026" className={`w-full border rounded-xl p-3 outline-none focus:ring-2 focus:ring-cyan-600 font-medium text-sm transition-all ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
               </div>
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Monthly ledger</label>
                 <select name="cycleId" defaultValue={activeCycle?.id || ''} className={`w-full border rounded-xl p-3 text-sm outline-none focus:ring-2 focus:ring-emerald-600/20 ${theme === 'dark' ? 'bg-[#111111] border-[#383838] text-white' : 'bg-[#f6f4ef] border-[#d8d2c8] text-gray-900'}`}>
                   <option value="">Do not assign to a month</option>
-                  {billingCycles.filter(cycle => role === ROLES.LANDLORD || cycle.status === 'OPEN').map(cycle => <option key={cycle.id} value={cycle.id}>{cycle.month}{cycle.status === 'CLOSED' ? ' · Closed' : ' · Active'}</option>)}
+                  {billingCycles.filter(cycle => role === ROLES.LANDLORD || cycle.status === 'OPEN').map(cycle => <option key={cycle.id} value={cycle.id}>{cycle.month} rent · {getCycleWaterPeriod(cycle)?.label || 'prior month'} water{cycle.status === 'CLOSED' ? ' · Closed' : ' · Active'}</option>)}
                 </select>
               </div>
               <div>
@@ -4972,7 +5102,7 @@ export default function App() {
               </div>
 
               <div>
-                <h4 className={`font-extrabold text-lg mb-3 border-b pb-3 ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>Outstanding Balance · All Recorded Months</h4>
+                <h4 className={`font-extrabold text-lg mb-3 border-b pb-3 ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>Outstanding Balance · Entered Bills</h4>
                 <div className="grid grid-cols-3 gap-3">
                   {[
                     ['Rent Arrears', selectedTenantArrears.rent],
@@ -4985,13 +5115,17 @@ export default function App() {
                     </div>
                   ))}
                 </div>
-                <p className="mt-2 text-xs text-gray-500">The total adds only the unpaid portion of each saved monthly bill ({selectedTenantArrears.recordedMonths} recorded bills).</p>
+                <p className="mt-2 text-xs text-gray-500">Only entered monthly bills count toward arrears ({selectedTenantArrears.recordedMonths} entered bills). Missing or unentered past months are excluded. Rent follows the named month; water is for the month before it.</p>
+                <div className={`mt-3 grid grid-cols-2 gap-3 rounded-xl border p-3 text-xs ${theme === 'dark' ? 'border-slate-800 bg-slate-950' : 'border-[#E8DFCE] bg-[#F4EFE6]'}`}>
+                  <div><span className="block text-gray-500">Rent paid · all recorded months</span><strong className="mt-1 block font-mono">{formatKes(selectedTenantPaidTotals.rentPaid)}</strong></div>
+                  <div><span className="block text-gray-500">Water paid · all recorded months</span><strong className="mt-1 block font-mono">{formatKes(selectedTenantPaidTotals.waterPaid)}</strong></div>
+                </div>
               </div>
 
               <section aria-labelledby="tenant-bill-history-heading">
                 <div className={`mb-3 border-b pb-3 ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>
                   <h4 id="tenant-bill-history-heading" className="font-extrabold text-lg">Bills & Payments by Month</h4>
-                  <p className="mt-1 text-xs text-gray-500">Each month shows its own billed, paid, and remaining rent and water amounts.</p>
+                  <p className="mt-1 text-xs text-gray-500">Rent belongs to the displayed month. Water belongs to the month immediately before it.</p>
                 </div>
                 {selectedTenantBillHistory.length === 0 ? (
                   <p className={`rounded-xl border border-dashed p-5 text-center text-sm text-gray-500 ${theme === 'dark' ? 'border-slate-700' : 'border-[#DCD4C6]'}`}>No monthly bills have been recorded for this tenant yet.</p>
@@ -5006,24 +5140,24 @@ export default function App() {
                         <article key={bill.id || `${bill.tenantId}_${bill.cycleId}`} className={`rounded-xl border p-4 ${theme === 'dark' ? 'border-slate-800 bg-slate-950' : 'border-[#E8DFCE] bg-[#F4EFE6]'}`}>
                           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                             <h5 className="font-bold">{monthLabel}{isCurrentMonth ? ' · Current month' : ''}</h5>
-                            <span className={`rounded-full px-2.5 py-1 text-xs font-bold ${bill.totalDue > 0 ? (theme === 'dark' ? 'bg-rose-500/10 text-rose-400' : 'bg-rose-100 text-rose-700') : (theme === 'dark' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-emerald-100 text-emerald-700')}`}>{bill.totalDue > 0 ? `${formatKes(bill.totalDue)} due` : 'Paid'}</span>
+                            <span className={`rounded-full px-2.5 py-1 text-xs font-bold ${bill.billEntryRequired ? (theme === 'dark' ? 'bg-slate-800 text-slate-300' : 'bg-slate-100 text-slate-700') : bill.totalDue > 0 ? (theme === 'dark' ? 'bg-rose-500/10 text-rose-400' : 'bg-rose-100 text-rose-700') : (theme === 'dark' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-emerald-100 text-emerald-700')}`}>{bill.billEntryRequired ? 'Bill not entered' : bill.totalDue > 0 ? `${formatKes(bill.totalDue)} due` : 'Paid'}</span>
                           </div>
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                             {[
                               ['Rent', bill.expectedRent, bill.paidRent, bill.rentDue],
-                              ['Water', bill.expectedWater, bill.paidWater, bill.waterDue],
+                              [`Water · ${getCycleWaterPeriod(bill.billingCycle)?.label || 'prior month'}`, bill.expectedWater, bill.paidWater, bill.waterDue],
                             ].map(([charge, billed, paid, due]) => (
                               <div key={charge} className={`rounded-lg border p-3 ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>
                                 <p className="text-xs font-bold uppercase tracking-wider text-gray-500">{charge}</p>
-                                <p className="mt-1 text-xs text-gray-500">Billed <strong className={theme === 'dark' ? 'text-slate-200' : 'text-gray-800'}>{formatKes(billed)}</strong> · Paid <strong className={theme === 'dark' ? 'text-slate-200' : 'text-gray-800'}>{formatKes(paid)}</strong></p>
-                                <p className={`mt-1 text-xs font-bold ${Number(due) > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>Still owed: {formatKes(due)}</p>
+                                <p className="mt-1 text-xs text-gray-500">Billed <strong className={theme === 'dark' ? 'text-slate-200' : 'text-gray-800'}>{bill.billEntryRequired ? 'Not entered' : formatKes(billed)}</strong> · Paid <strong className={theme === 'dark' ? 'text-slate-200' : 'text-gray-800'}>{formatKes(paid)}</strong></p>
+                                <p className={`mt-1 text-xs font-bold ${bill.billEntryRequired ? 'text-gray-500' : Number(due) > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>Still owed: {bill.billEntryRequired ? 'Not calculated until entered' : formatKes(due)}</p>
                               </div>
                             ))}
                           </div>
                           <div className={`mt-3 flex flex-wrap justify-between gap-2 border-t pt-3 text-xs ${theme === 'dark' ? 'border-slate-800 text-slate-400' : 'border-[#DCD4C6] text-gray-600'}`}>
-                            <span>Total billed {formatKes(totalBilled)}</span>
-                            <span>Total paid {formatKes(totalPaid)}</span>
-                            <strong className={bill.totalDue > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}>Balance {formatKes(bill.totalDue)}</strong>
+                            <span>Cycle charges {bill.billEntryRequired ? 'Not entered' : formatKes(totalBilled)}</span>
+                            <span>Cycle payments {formatKes(totalPaid)}</span>
+                            <strong className={bill.billEntryRequired ? 'text-gray-500' : bill.totalDue > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}>Balance {bill.billEntryRequired ? 'Not calculated' : formatKes(bill.totalDue)}</strong>
                           </div>
                         </article>
                       );

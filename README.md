@@ -94,8 +94,8 @@ The package name is `ke.co.houseapprentals`. Both builds support Android 7.0+ (A
 
 ### Download
 
-- [Android 10 and newer](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.6-Android-10-plus.apk)
-- [Android 7–9, including Galaxy S8](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.6-Android-7-to-9.apk)
+- [Android 10 and newer](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.7-Android-10-plus.apk)
+- [Android 7–9, including Galaxy S8](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.7-Android-7-to-9.apk)
 
 The Android 7–9 variant was previously smoke-tested on an Android 9 Samsung SM-J337A handset. Record a fresh device smoke check for each release before describing it as verified on a physical phone.
 
@@ -124,7 +124,7 @@ npm test
 npm run build
 ```
 
-The Node test suite covers money allocation, workspace access, password cooldowns, and update release parsing/version selection.
+The Node test suite covers money allocation, workspace access, password cooldowns, historical bills, numeric house ordering, and update release parsing/version selection.
 
 ## Project layout
 
@@ -136,4 +136,4 @@ The Node test suite covers money allocation, workspace access, password cooldown
 - `firestore.rules` — Firestore authorization and data validation.
 - `android/` — Capacitor Android project and APK build configuration.
 
-Financial totals use confirmed payments. Overpayments are retained as credit, duplicate transaction references are blocked, and tenant removal archives records rather than deleting financial history. Audit records are appended to `auditLogs`.
+Financial totals use confirmed payments. Rent and water arrears are kept separate and count only saved bill amounts; a past month with no entered bill is not treated as debt. Overpayments are retained as credit, duplicate transaction references are blocked, and tenant removal archives records rather than deleting financial history. Tenant and billing lists use numeric house order. Audit records are appended to `auditLogs`.
