@@ -1,0 +1,77 @@
+name: Sync Android update manifest
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-android-update-manifest
+  cancel-in-progress: false
+
+jobs:
+  sync-manifest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Write manifest for the latest release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: release } = await github.rest.repos.getLatestRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+            });
+            const tag = release.tag_name;
+            const version = tag.replace(/^v/, '');
+            if (!/^\d+\.\d+\.\d+$/.test(version)) {
+              throw new Error(`Unsupported Android release tag: ${tag}`);
+            }
+
+            const expectedNames = [
+              `Ruiru-Rentals-${version}-Android-10-plus.apk`,
+              `Ruiru-Rentals-${version}-Android-7-to-9.apk`,
+            ];
+            const assets = expectedNames.map((name) => {
+              const matches = release.assets.filter((asset) => asset.name === name);
+              if (matches.length !== 1) throw new Error(`Expected exactly one release asset named ${name}`);
+              const asset = matches[0];
+              const url = new URL(asset.browser_download_url);
+              const expectedPath = `/vivianchege/rental-app/releases/download/${tag}/${name}`;
+              if (url.protocol !== 'https:' || url.hostname !== 'github.com' || url.pathname !== expectedPath) {
+                throw new Error(`Unexpected APK download URL for ${name}`);
+              }
+              return { name, browser_download_url: asset.browser_download_url };
+            });
+
+            const releaseUrl = new URL(release.html_url);
+            if (releaseUrl.protocol !== 'https:' || releaseUrl.hostname !== 'github.com' ||
+                releaseUrl.pathname !== `/vivianchege/rental-app/releases/tag/${tag}`) {
+              throw new Error('Unexpected GitHub release page URL');
+            }
+
+            const manifest = {
+              tag_name: tag,
+              html_url: release.html_url,
+              body: release.body || '',
+              assets,
+            };
+            require('node:fs').writeFileSync('app-update.json', `${JSON.stringify(manifest, null, 2)}\n`);
+
+      - name: Commit the updated manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app-update.json
+          if git diff --cached --quiet; then
+            echo "The update manifest is already current."
+          else
+            git commit -m "Sync Android update manifest"
+            git push origin HEAD:main
+          fi

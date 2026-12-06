@@ -9,6 +9,7 @@ import {
 } from '../src/lib/releaseUpdates.js';
 
 const API_URL = 'https://api.github.com/repos/vivianchege/rental-app/releases/latest';
+const RAW_MANIFEST_PREFIX = 'https://raw.githubusercontent.com/vivianchege/rental-app/main/app-update.json?cacheBust=';
 
 function createRelease({
   tag = 'v1.6.0',
@@ -82,6 +83,30 @@ test('selects modern APK for Android API 29 and newer', async () => {
     androidApiLevel: 35,
     releaseNotes: ['Updated rent and payment workflows', 'Improved Android compatibility'],
   });
+});
+
+test('falls back to an uncached GitHub manifest when the releases API is rate-limited', async () => {
+  const calls = [];
+  const result = await checkForAppUpdate({
+    currentVersion: '1.5.0',
+    androidApiLevel: 35,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, cache: options.cache });
+      if (url === API_URL) return { ok: false, status: 403 };
+      assert.ok(url.startsWith(RAW_MANIFEST_PREFIX));
+      return jsonResponse(createRelease());
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, API_URL);
+  assert.equal(calls[1].cache, 'no-store');
+  assert.equal(result.updateAvailable, true);
+  assert.equal(result.latestVersion, '1.6.0');
+  assert.equal(
+    result.apkDownloadUrl,
+    'https://github.com/vivianchege/rental-app/releases/download/v1.6.0/Ruiru-Rentals-1.6.0-Android-10-plus.apk',
+  );
 });
 
 test('returns short plain-text release notes for the update dialog', async () => {

@@ -1,0 +1,15 @@
+{
+  "tag_name": "v1.6.4",
+  "html_url": "https://github.com/vivianchege/rental-app/releases/tag/v1.6.4",
+  "body": "Fixed landlord edits for historical bills created with older tenant-cycle metadata and added a startup connection grace period.",
+  "assets": [
+    {
+      "name": "Ruiru-Rentals-1.6.4-Android-10-plus.apk",
+      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.6.4/Ruiru-Rentals-1.6.4-Android-10-plus.apk"
+    },
+    {
+      "name": "Ruiru-Rentals-1.6.4-Android-7-to-9.apk",
+      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.6.4/Ruiru-Rentals-1.6.4-Android-7-to-9.apk"
+    }
+  ]
+}

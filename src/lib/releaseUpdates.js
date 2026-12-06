@@ -1,5 +1,7 @@
 const LATEST_RELEASE_URL =
   'https://api.github.com/repos/vivianchege/rental-app/releases/latest';
+const RAW_UPDATE_MANIFEST_URL =
+  'https://raw.githubusercontent.com/vivianchege/rental-app/main/app-update.json';
 const REPOSITORY_PATH = ['vivianchege', 'rental-app'];
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const VERSION_RE =
@@ -101,6 +103,62 @@ function isTimeout(error, signal) {
   return signal.aborted || error?.name === 'TimeoutError';
 }
 
+async function fetchReleaseJson(url, label, { fetchImpl, timeoutMs, noCache = false }) {
+  const timeout = timeoutSignal(timeoutMs);
+  try {
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        headers: { Accept: 'application/vnd.github+json, application/json' },
+        signal: timeout.signal,
+        ...(noCache ? { cache: 'no-store' } : {}),
+      });
+    } catch (cause) {
+      if (isTimeout(cause, timeout.signal)) throw failure('TIMEOUT', `${label} timed out.`, cause);
+      throw failure('NETWORK_ERROR', `Unable to reach ${label}.`, cause);
+    }
+
+    if (typeof response?.ok !== 'boolean') throw failure('INVALID_RESPONSE', `${label} returned an invalid response.`);
+    if (!response.ok) throw failure('HTTP_ERROR', `${label} returned HTTP ${response.status ?? 'error'}.`);
+    if (typeof response.json !== 'function') throw failure('INVALID_RESPONSE', `${label} has no JSON body.`);
+    try {
+      return await response.json();
+    } catch (cause) {
+      if (isTimeout(cause, timeout.signal)) throw failure('TIMEOUT', `${label} timed out.`, cause);
+      throw failure('INVALID_JSON', `${label} returned malformed JSON.`, cause);
+    }
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+async function fetchLatestRelease({ fetchImpl, timeoutMs }) {
+  let apiError;
+  try {
+    return await fetchReleaseJson(LATEST_RELEASE_URL, 'GitHub releases API', { fetchImpl, timeoutMs });
+  } catch (error) {
+    apiError = error instanceof ReleaseUpdateError
+      ? error
+      : failure('NETWORK_ERROR', 'Unable to reach GitHub releases API.', error);
+  }
+
+  try {
+    const manifestUrl = `${RAW_UPDATE_MANIFEST_URL}?cacheBust=${Date.now()}`;
+    return await fetchReleaseJson(manifestUrl, 'GitHub update manifest', {
+      fetchImpl,
+      timeoutMs,
+      noCache: true,
+    });
+  } catch (fallbackError) {
+    if (apiError.code === 'TIMEOUT' && fallbackError.code === 'TIMEOUT') throw apiError;
+    throw failure(
+      apiError.code || 'UPDATE_SOURCES_UNAVAILABLE',
+      `${apiError.message} The GitHub update manifest fallback also failed (${fallbackError.message}).`,
+      fallbackError,
+    );
+  }
+}
+
 function githubUrl(value, path, errorCode, label) {
   let url;
   let segments;
@@ -183,65 +241,39 @@ export async function checkForAppUpdate({
   }
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a fetch function.');
 
-  const timeout = timeoutSignal(timeoutMs);
-  try {
-    let response;
-    try {
-      response = await fetchImpl(LATEST_RELEASE_URL, {
-        headers: { Accept: 'application/vnd.github+json' },
-        signal: timeout.signal,
-      });
-    } catch (cause) {
-      if (isTimeout(cause, timeout.signal)) throw failure('TIMEOUT', 'GitHub update check timed out.', cause);
-      throw failure('NETWORK_ERROR', 'Unable to reach GitHub for updates.', cause);
-    }
-
-    if (typeof response?.ok !== 'boolean') throw failure('INVALID_RESPONSE', 'GitHub returned an invalid response.');
-    if (!response.ok) throw failure('HTTP_ERROR', `GitHub returned HTTP ${response.status ?? 'error'}.`);
-    if (typeof response.json !== 'function') throw failure('INVALID_RESPONSE', 'GitHub response has no JSON body.');
-
-    let release;
-    try {
-      release = await response.json();
-    } catch (cause) {
-      if (isTimeout(cause, timeout.signal)) throw failure('TIMEOUT', 'GitHub update check timed out.', cause);
-      throw failure('INVALID_JSON', 'GitHub returned malformed release JSON.', cause);
-    }
-    if (!release || typeof release !== 'object' || Array.isArray(release)) {
-      throw failure('INVALID_RESPONSE', 'GitHub release data must be an object.');
-    }
-
-    let latest;
-    try {
-      latest = parseVersion(release.tag_name);
-    } catch (cause) {
-      throw failure('INVALID_TAG', 'GitHub release has an invalid semantic version tag.', cause);
-    }
-    const releaseUrl = githubUrl(
-      release.html_url,
-      [...REPOSITORY_PATH, 'releases', 'tag', release.tag_name],
-      'INVALID_RELEASE_URL',
-      'page',
-    );
-    const versionComparison = compareSemanticVersions(latest.normalized, current.normalized);
-    const updateAvailable = versionComparison > 0;
-    let apkDownloadUrl = null;
-    if (updateAvailable) {
-      if (!Array.isArray(release.assets)) throw failure('INVALID_ASSETS', 'GitHub release assets must be an array.');
-      apkDownloadUrl = selectApk(release.assets, latest, release.tag_name, androidApiLevel);
-    }
-
-    return {
-      currentVersion: current.normalized,
-      latestVersion: latest.normalized,
-      updateAvailable,
-      installedNewerThanLatest: versionComparison < 0,
-      releaseUrl,
-      apkDownloadUrl,
-      androidApiLevel,
-      releaseNotes: releaseNoteLines(release.body),
-    };
-  } finally {
-    timeout.cleanup();
+  const release = await fetchLatestRelease({ fetchImpl, timeoutMs });
+  if (!release || typeof release !== 'object' || Array.isArray(release)) {
+    throw failure('INVALID_RESPONSE', 'GitHub release data must be an object.');
   }
+
+  let latest;
+  try {
+    latest = parseVersion(release.tag_name);
+  } catch (cause) {
+    throw failure('INVALID_TAG', 'GitHub release has an invalid semantic version tag.', cause);
+  }
+  const releaseUrl = githubUrl(
+    release.html_url,
+    [...REPOSITORY_PATH, 'releases', 'tag', release.tag_name],
+    'INVALID_RELEASE_URL',
+    'page',
+  );
+  const versionComparison = compareSemanticVersions(latest.normalized, current.normalized);
+  const updateAvailable = versionComparison > 0;
+  let apkDownloadUrl = null;
+  if (updateAvailable) {
+    if (!Array.isArray(release.assets)) throw failure('INVALID_ASSETS', 'GitHub release assets must be an array.');
+    apkDownloadUrl = selectApk(release.assets, latest, release.tag_name, androidApiLevel);
+  }
+
+  return {
+    currentVersion: current.normalized,
+    latestVersion: latest.normalized,
+    updateAvailable,
+    installedNewerThanLatest: versionComparison < 0,
+    releaseUrl,
+    apkDownloadUrl,
+    androidApiLevel,
+    releaseNotes: releaseNoteLines(release.body),
+  };
 }
