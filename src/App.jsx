@@ -317,6 +317,7 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [internetAvailable, setInternetAvailable] = useState(false);
   const [internetCheckPending, setInternetCheckPending] = useState(true);
+  const [initialConnectionGraceElapsed, setInitialConnectionGraceElapsed] = useState(false);
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [biometricLabel, setBiometricLabel] = useState('biometric');
   const [biometricError, setBiometricError] = useState('');
@@ -530,6 +531,11 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
     };
   }, [clearWorkspaceData]);
+
+  useEffect(() => {
+    const graceTimer = window.setTimeout(() => setInitialConnectionGraceElapsed(true), 8000);
+    return () => window.clearTimeout(graceTimer);
+  }, []);
 
   const loadLoginSecurityState = useCallback(async () => {
     try {
@@ -3270,6 +3276,15 @@ export default function App() {
       </section>
     </div>
   );
+
+  if (!internetAvailable && (!initialConnectionGraceElapsed || internetCheckPending)) {
+    return (
+      <main className={`flex min-h-[100svh] flex-col items-center justify-center gap-4 px-5 py-10 ${theme === 'dark' ? 'bg-[#171717] text-slate-100' : 'bg-[#f6f4ef] text-slate-900'}`}>
+        <div className={`h-11 w-11 animate-spin rounded-full border-4 border-t-transparent ${theme === 'dark' ? 'border-slate-300' : 'border-slate-700'}`} aria-hidden="true" />
+        <p role="status" className={`text-sm font-medium ${theme === 'dark' ? 'text-slate-300' : 'text-slate-600'}`}>Connecting to Ruiru Rentals…</p>
+      </main>
+    );
+  }
 
   if (!internetAvailable) {
     return (

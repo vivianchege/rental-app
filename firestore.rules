@@ -650,12 +650,25 @@ service cloud.firestore {
     }
 
     function landlordClosedTenantCycleUpdateIsValid(appId, recordId) {
+      let before = resource.data;
       let data = request.resource.data;
-      return isLandlord() && isValidTenantCycle(data, recordId) &&
+      return isLandlord() &&
+        data.keys().hasAll([
+          'tenantId', 'cycleId', 'expectedRent', 'expectedWater',
+          'paidRent', 'paidWater', 'status'
+        ]) &&
+        before.tenantId is string && before.cycleId is string &&
+        recordId == before.tenantId + '_' + before.cycleId &&
+        data.tenantId == before.tenantId && data.cycleId == before.cycleId &&
+        data.expectedRent is number && data.expectedRent >= 0 && data.expectedRent <= 1000000000000 &&
+        data.expectedWater is number && data.expectedWater >= 0 && data.expectedWater <= 1000000000000 &&
+        data.paidRent is number && data.paidRent >= 0 && data.paidRent <= 1000000000000 &&
+        data.paidWater is number && data.paidWater >= 0 && data.paidWater <= 1000000000000 &&
+        data.status in ['CLEARED', 'ARREARS'] &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 40)) &&
         tenantCycleParentIsClosed(appId, data) &&
         data.diff(resource.data).affectedKeys().hasOnly([
-          'expectedRent', 'expectedWater', 'paidRent', 'paidWater', 'status',
-          'updatedBy', 'updatedAt', 'workspaceId'
+          'expectedRent', 'expectedWater', 'status', 'updatedBy', 'updatedAt'
         ]) &&
         closedTenantCycleStatusMatchesBalances(data);
     }
