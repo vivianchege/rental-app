@@ -1,15 +1,15 @@
 {
-  "tag_name": "v1.6.5",
-  "html_url": "https://github.com/vivianchege/rental-app/releases/tag/v1.6.5",
-  "body": "The in-app update check now falls back to an uncached GitHub repository manifest when GitHub rate-limits the releases API. Publishing Android releases automatically syncs the manifest.",
+  "tag_name": "v1.6.7",
+  "html_url": "https://github.com/vivianchege/rental-app/releases/tag/v1.6.7",
+  "body": "Ruiru Rentals 1.6.7\n\n- Historical arrears now count only bills whose amounts were entered and saved; rent and water remain separate.\n- Tenant and monthly billing lists are ordered numerically by house number.\n- Water service months are labeled separately from rent months.\n- Improved the in-app update check fallback and assistant links to relevant billing screens.\n- Includes separate APKs for Android 7–9 and Android 10+.\r\n",
   "assets": [
     {
-      "name": "Ruiru-Rentals-1.6.5-Android-10-plus.apk",
-      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.6.5/Ruiru-Rentals-1.6.5-Android-10-plus.apk"
+      "name": "Ruiru-Rentals-1.6.7-Android-10-plus.apk",
+      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.6.7/Ruiru-Rentals-1.6.7-Android-10-plus.apk"
     },
     {
-      "name": "Ruiru-Rentals-1.6.5-Android-7-to-9.apk",
-      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.6.5/Ruiru-Rentals-1.6.5-Android-7-to-9.apk"
+      "name": "Ruiru-Rentals-1.6.7-Android-7-to-9.apk",
+      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.6.7/Ruiru-Rentals-1.6.7-Android-7-to-9.apk"
     }
   ]
 }
