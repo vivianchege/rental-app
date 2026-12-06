@@ -9,7 +9,7 @@ import {
 } from '../src/lib/releaseUpdates.js';
 
 const API_URL = 'https://api.github.com/repos/vivianchege/rental-app/releases/latest';
-const RAW_MANIFEST_PREFIX = 'https://raw.githubusercontent.com/vivianchege/rental-app/main/app-update.json?cacheBust=';
+const RAW_MANIFEST_PREFIX = 'https://github.com/vivianchege/rental-app/raw/refs/heads/main/app-update.json?cacheBust=';
 
 function createRelease({
   tag = 'v1.6.0',

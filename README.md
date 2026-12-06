@@ -94,8 +94,8 @@ The package name is `ke.co.houseapprentals`. Both builds support Android 7.0+ (A
 
 ### Download
 
-- [Android 10 and newer](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.5-Android-10-plus.apk)
-- [Android 7–9, including Galaxy S8](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.5-Android-7-to-9.apk)
+- [Android 10 and newer](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.6-Android-10-plus.apk)
+- [Android 7–9, including Galaxy S8](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.6-Android-7-to-9.apk)
 
 The Android 7–9 variant was previously smoke-tested on an Android 9 Samsung SM-J337A handset. Record a fresh device smoke check for each release before describing it as verified on a physical phone.
 
@@ -114,7 +114,7 @@ The generated files are placed in `android/app/build/outputs/shareable-apks/`. T
 
 The app version comes from `package.json`; Gradle derives a monotonically increasing Android version code from it. The APKs are non-debuggable release builds signed with the same local Android debug key as the existing GitHub downloads. The build script verifies that signer before it copies either APK, so a different computer's debug key cannot silently produce incompatible updates. Keep this key safe; replacing it prevents Android from installing future APKs as updates. These APKs are for direct installation and private sharing, not Play Store distribution.
 
-On Android, **Settings → Check updates** checks the latest published GitHub release each time it is pressed. If GitHub's releases API is rate-limited, the app reads the release manifest from this repository on `raw.githubusercontent.com`. Publishing a GitHub release automatically refreshes that manifest. The app reports the installed and latest versions when current, or opens an update dialog with the matching device APK and release notes. The APK downloads through Android Download Manager; Android still asks the user to approve installation. On the first update, Android may ask the user to allow installs from Ruiru Rentals. Return to the app and press the update button again after granting that setting.
+On Android, **Settings → Check updates** checks the latest published GitHub release each time it is pressed. If GitHub's releases API is rate-limited, the app reads the release manifest from this repository's raw GitHub URL. Publishing a GitHub release automatically refreshes that manifest. The app reports the installed and latest versions when current, or opens an update dialog with the matching device APK and release notes. The APK downloads through Android Download Manager; Android still asks the user to approve installation. On the first update, Android may ask the user to allow installs from Ruiru Rentals. Return to the app and press the update button again after granting that setting.
 
 ## Checks
 

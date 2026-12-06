@@ -21,6 +21,7 @@ import { APP_IDLE_TIMEOUT_MS, formatLockoutDuration, getCurrentTimestamp, getNex
 import { firebaseClientConfig } from './lib/firebaseClientConfig.js';
 import { probeInternetAccess } from './lib/connectivity.js';
 import { checkForAppUpdate, normalizeInstalledVersion } from './lib/releaseUpdates.js';
+import { getTenantCycleArrears, summarizeTenantArrears } from './lib/tenantBalances.js';
 import { NativeAppUpdater } from './lib/nativeAppUpdater.js';
 import { callRentalFunction } from './lib/supabaseFunctions.js';
 
@@ -1068,19 +1069,42 @@ export default function App() {
   const activeTenantCycles = useMemo(() => new Map(
     tenantCycles.filter(cycle => cycle.cycleId === activeCycle?.id).map(cycle => [cycle.tenantId, cycle])
   ), [tenantCycles, activeCycle]);
+  const tenantArrearsById = useMemo(() => summarizeTenantArrears(
+    tenantCycles,
+    activeTenants.map(tenant => tenant.id),
+  ), [activeTenants, tenantCycles]);
+  const allTenantArrears = useMemo(() => [...tenantArrearsById.values()].reduce((totals, arrears) => ({
+    rent: totals.rent + arrears.rent,
+    water: totals.water + arrears.water,
+    total: totals.total + arrears.total,
+    recordedMonths: totals.recordedMonths + arrears.recordedMonths,
+  }), { rent: 0, water: 0, total: 0, recordedMonths: 0 }), [tenantArrearsById]);
+  const billingCycleById = useMemo(() => new Map(billingCycles.map(cycle => [cycle.id, cycle])), [billingCycles]);
+  const billingCycleOrder = useMemo(() => new Map(billingCycles.map((cycle, index) => [cycle.id, index])), [billingCycles]);
+  const selectedTenantBillHistory = useMemo(() => {
+    const selectedTenantId = selectedTenantForDetails?.id;
+    if (!selectedTenantId) return [];
+    return tenantCycles
+      .filter(cycleTenant => cycleTenant.tenantId === selectedTenantId)
+      .map(cycleTenant => ({
+        ...cycleTenant,
+        billingCycle: billingCycleById.get(cycleTenant.cycleId) || null,
+        ...getTenantCycleArrears(cycleTenant),
+      }))
+      .sort((left, right) => (
+        (billingCycleOrder.get(left.cycleId) ?? Number.MAX_SAFE_INTEGER) -
+        (billingCycleOrder.get(right.cycleId) ?? Number.MAX_SAFE_INTEGER)
+      ));
+  }, [selectedTenantForDetails?.id, tenantCycles, billingCycleById, billingCycleOrder]);
+  const selectedTenantArrears = selectedTenantForDetails
+    ? tenantArrearsById.get(selectedTenantForDetails.id) || { rent: 0, water: 0, total: 0, recordedMonths: 0 }
+    : { rent: 0, water: 0, total: 0, recordedMonths: 0 };
   const selectedTenantCycle = selectedTenant ? activeTenantCycles.get(selectedTenant.id) : null;
-  const selectedDetailCycle = selectedTenantForDetails ? activeTenantCycles.get(selectedTenantForDetails.id) : null;
   const selectedDetailHouse = selectedTenantForDetails
     ? houses.find(house => house.id === selectedTenantForDetails.houseId)
     : null;
   const selectedDetailRent = Number(selectedDetailHouse?.rent ?? selectedTenantForDetails?.expectedRent ?? 0);
   const selectedDetailDeposit = selectedDetailRent;
-  const selectedDetailRentDue = selectedDetailCycle
-    ? Number(selectedDetailCycle.expectedRent || 0) - Number(selectedDetailCycle.paidRent || 0)
-    : Number(selectedTenantForDetails?.expectedRent || 0) - Number(selectedTenantForDetails?.paidRent || 0);
-  const selectedDetailWaterDue = selectedDetailCycle
-    ? Number(selectedDetailCycle.expectedWater || 0) - Number(selectedDetailCycle.paidWater || 0)
-    : Number(selectedTenantForDetails?.expectedWater || 0) - Number(selectedTenantForDetails?.paidWater || 0);
   const selectedNewTenantHouse = houses.find(house => house.id === newTenantHouseId);
   const selectedEditTenantHouse = houses.find(house => house.id === editTenantHouseId);
   const ledgerMonths = useMemo(() => {
@@ -1091,18 +1115,15 @@ export default function App() {
   const filteredBillingTenants = useMemo(() => {
     const normalizedSearch = tenantSearch.trim().toLowerCase();
     return activeTenants.filter(tenant => {
-      const cycle = activeTenantCycles.get(tenant.id);
-      const rentDue = Number(cycle?.expectedRent || 0) - Number(cycle?.paidRent || 0);
-      const waterDue = Number(cycle?.expectedWater || 0) - Number(cycle?.paidWater || 0);
-      const hasArrears = Boolean(cycle) && (rentDue > 0 || waterDue > 0);
-      const isCleared = Boolean(cycle) && rentDue <= 0 && waterDue <= 0;
+      const hasArrears = Number(tenantArrearsById.get(tenant.id)?.total || 0) > 0;
+      const isCleared = !hasArrears;
       const matchesSearch = !normalizedSearch || tenant.name?.toLowerCase().includes(normalizedSearch);
       const matchesStatus = tenantStatusFilter === 'ALL'
         || (tenantStatusFilter === 'ARREARS' && hasArrears)
         || (tenantStatusFilter === 'CLEARED' && isCleared);
       return matchesSearch && matchesStatus;
     });
-  }, [activeTenants, activeTenantCycles, tenantSearch, tenantStatusFilter]);
+  }, [activeTenants, tenantArrearsById, tenantSearch, tenantStatusFilter]);
 
   // Derived occupancies
   const occupiedHouseIds = useMemo(() => {
@@ -3926,7 +3947,7 @@ export default function App() {
                       <tr>
                         <th className="p-4 font-bold">Tenant Name</th>
                         <th className="p-4 font-bold">House / Unit</th>
-                        <th className="p-4 font-bold hidden sm:table-cell">Bal Status</th>
+                        <th className="p-4 font-bold hidden sm:table-cell">All-month arrears</th>
                         <th className="p-4 font-bold text-right">Actions</th>
                       </tr>
                     </thead>
@@ -3936,14 +3957,8 @@ export default function App() {
                       )}
                       {sortedTenants.map(tenant => {
                         const house = houses.find(h => h.id === tenant.houseId);
-                        const cycle = activeTenantCycles.get(tenant.id);
-                        const rentDue = cycle
-                          ? Number(cycle.expectedRent || 0) - Number(cycle.paidRent || 0)
-                          : Number(tenant.expectedRent || 0) - Number(tenant.paidRent || 0);
-                        const waterDue = cycle
-                          ? Number(cycle.expectedWater || 0) - Number(cycle.paidWater || 0)
-                          : Number(tenant.expectedWater || 0) - Number(tenant.paidWater || 0);
-                        const owesMoney = rentDue > 0 || waterDue > 0;
+                        const allMonthBalance = Number(tenantArrearsById.get(tenant.id)?.total || 0);
+                        const owesMoney = allMonthBalance > 0;
                         return (
                           <tr key={tenant.id} className={`transition cursor-pointer ${theme === 'dark' ? 'hover:bg-slate-950/40' : 'hover:bg-[#FDFBF7]'}`} onClick={() => setSelectedTenantForDetails(tenant)}>
                             <td className="p-4"><button type="button" onClick={event => {
@@ -3957,7 +3972,8 @@ export default function App() {
                             }} className={`text-left font-bold underline decoration-transparent underline-offset-4 transition hover:decoration-current ${theme === 'dark' ? 'text-white hover:text-slate-200' : 'text-gray-900 hover:text-gray-700'}`}>{tenant.name}</button></td>
                             <td className={`p-4 font-semibold ${theme === 'dark' ? 'text-slate-300' : 'text-gray-600'}`}>{house?.name || 'Unknown'}</td>
                             <td className="p-4 hidden sm:table-cell">
-                              {owesMoney ? <span className={`font-bold text-[10px] uppercase tracking-wider px-2.5 py-1 rounded-md border ${theme === 'dark' ? 'bg-rose-500/10 text-rose-400 border-rose-500/20' : 'bg-rose-500/10 text-rose-600 border-rose-500/20'}`}>Has Arrears</span> : <span className={`font-bold text-[10px] uppercase tracking-wider px-2.5 py-1 rounded-md border ${theme === 'dark' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-emerald-500/10 text-emerald-600 border-emerald-500/20'}`}>Cleared</span>}
+                              <span className={`block font-mono font-bold ${owesMoney ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>{formatKes(allMonthBalance)}</span>
+                              <span className="mt-1 block text-[10px] font-medium text-gray-500">{owesMoney ? 'Unpaid across recorded months' : 'No recorded arrears'}</span>
                             </td>
                             <td className="p-4 text-right">
                               <button onClick={(e) => { e.stopPropagation(); setSelectedTenantForDetails(tenant); }} className={`text-xs font-bold px-4 py-2 rounded-lg border transition-colors ${theme === 'dark' ? 'text-gray-300 hover:text-white bg-white/5 border-white/10' : 'text-gray-700 hover:text-gray-900 bg-black/5 border-black/10'}`}>View Profile</button>
@@ -3984,6 +4000,20 @@ export default function App() {
                     </div>
                   </div>
                 </div>
+
+                <section className="grid grid-cols-1 gap-3 md:grid-cols-3" aria-label="Outstanding tenant arrears across recorded billing months">
+                  {[
+                    ['Rent arrears · all months', allTenantArrears.rent],
+                    ['Water arrears · all months', allTenantArrears.water],
+                    ['Total tenant arrears · all months', allTenantArrears.total],
+                  ].map(([label, amount]) => (
+                    <div key={label} className={`rounded-xl border p-4 ${theme === 'dark' ? 'border-[#383838] bg-[#1f1f1f]' : 'border-[#e7e1d7] bg-[#fffdf9]'}`}>
+                      <p className="text-xs font-semibold text-gray-500">{label}</p>
+                      <p className={`mt-1 font-mono text-xl font-bold ${Number(amount) > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>{formatKes(amount)}</p>
+                      <p className="mt-1 text-[11px] text-gray-500">Across {allTenantArrears.recordedMonths} recorded tenant bills</p>
+                    </div>
+                  ))}
+                </section>
 
                 <section className={`rounded-2xl border p-4 ${theme === 'dark' ? 'border-[#383838] bg-[#1f1f1f]' : 'border-[#e7e1d7] bg-[#fffdf9]'}`} aria-labelledby="billing-month-heading">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -4040,6 +4070,7 @@ export default function App() {
                       const cycleTenant = activeTenantCycles.get(tenant.id);
                       const rentBal = Number(cycleTenant?.expectedRent || 0) - Number(cycleTenant?.paidRent || 0);
                       const waterBal = Number(cycleTenant?.expectedWater || 0) - Number(cycleTenant?.paidWater || 0);
+                      const allMonthBalance = Number(tenantArrearsById.get(tenant.id)?.total || 0);
                       const tenantRepairs = repairs.filter(r => r.houseId === tenant.houseId && r.status === 'OPEN');
                       const pendingPayments = activeCycle ? payments.filter(p => p.tenantId === tenant.id && p.status === 'PENDING' && p.cycleId === activeCycle.id) : [];
 
@@ -4057,11 +4088,16 @@ export default function App() {
                                 </div>
                               </div>
                               <div className={`text-right shrink-0 whitespace-nowrap p-2 rounded-xl border ${theme === 'dark' ? 'bg-white/5 border-white/5' : 'bg-black/5 border-black/5'}`}>
-                                <span className="text-[9px] text-gray-500 font-black uppercase block tracking-widest">Rent Bal</span>
+                                <span className="text-[9px] text-gray-500 font-black uppercase block tracking-widest">Rent Bal · this month</span>
                                 <span className={`text-sm font-black block ${rentBal > 0 ? (theme === 'dark' ? 'text-rose-500' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-500' : 'text-emerald-600')}`}>{formatKes(rentBal)}</span>
-                                <span className="text-[9px] text-gray-500 font-black uppercase block tracking-widest mt-1.5">Water Bal</span>
+                                <span className="text-[9px] text-gray-500 font-black uppercase block tracking-widest mt-1.5">Water Bal · this month</span>
                                 <span className={`text-sm font-black block ${waterBal > 0 ? (theme === 'dark' ? 'text-rose-500' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-500' : 'text-emerald-600')}`}>{formatKes(waterBal)}</span>
                               </div>
+                            </div>
+
+                            <div className={`mb-4 flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 ${theme === 'dark' ? 'border-rose-500/20 bg-rose-500/10' : 'border-rose-200 bg-rose-50'}`}>
+                              <span className={`text-xs font-semibold ${theme === 'dark' ? 'text-slate-300' : 'text-gray-700'}`}>Total arrears · all recorded months</span>
+                              <strong className={`shrink-0 font-mono text-sm ${allMonthBalance > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>{formatKes(allMonthBalance)}</strong>
                             </div>
 
                             {tenantRepairs.length > 0 && (
@@ -4897,8 +4933,8 @@ export default function App() {
       {/* Detail Modals (Non-Form) */}
       {selectedTenantForDetails && !isEditTenantModalOpen && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-60 backdrop-blur-sm transition-opacity" onClick={() => setSelectedTenantForDetails(null)}>
-          <div className={`rounded-3xl w-full max-w-lg p-0 overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 duration-200 ${theme === 'dark' ? 'bg-slate-900 border border-slate-800 text-white' : 'bg-[#FDFBF7] text-gray-900'}`} onClick={e => e.stopPropagation()}>
-            <div className="bg-gray-900 p-7 flex justify-between items-start text-white relative overflow-hidden">
+          <div className={`flex max-h-[90vh] w-full max-w-2xl flex-col rounded-3xl p-0 overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 duration-200 ${theme === 'dark' ? 'bg-slate-900 border border-slate-800 text-white' : 'bg-[#FDFBF7] text-gray-900'}`} onClick={e => e.stopPropagation()}>
+            <div className="shrink-0 bg-gray-900 p-6 sm:p-7 flex justify-between items-start text-white relative overflow-hidden">
               <div className="absolute inset-0 bg-black/10"></div>
               <div className="relative z-10">
                 <h2 className="text-3xl font-extrabold">{selectedTenantForDetails.name}</h2>
@@ -4907,7 +4943,7 @@ export default function App() {
               <button onClick={() => setSelectedTenantForDetails(null)} className="text-gray-400 hover:text-white relative z-10 p-1 bg-white/10 rounded-full"><X size={20}/></button>
             </div>
             
-            <div className="p-7 space-y-6">
+            <div className="min-h-0 overflow-y-auto p-5 sm:p-7 space-y-6">
               <div className="grid grid-cols-2 gap-4">
                 <div className={`p-4 rounded-2xl border ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
                   <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1.5">Assigned House</p>
@@ -4918,6 +4954,10 @@ export default function App() {
                   <p className={`font-bold flex items-center gap-2 ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}><Phone size={16} className={`shrink-0 ${theme === 'dark' ? 'text-emerald-500' : 'text-emerald-600'}`}/>{selectedTenantForDetails.phone}</p>
                 </div>
                 <div className={`p-4 rounded-2xl border ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
+                  <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1.5">Preferred Contact</p>
+                  <p className={`font-bold ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{selectedTenantForDetails.contactPref || 'Not set'}</p>
+                </div>
+                <div className={`p-4 rounded-2xl border ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
                   <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1.5">Monthly Rent</p>
                   <p className="font-mono text-lg font-black">{formatKes(selectedDetailRent)}</p>
                 </div>
@@ -4925,21 +4965,72 @@ export default function App() {
                   <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1.5">Security Deposit (one month)</p>
                   <p className="font-mono text-lg font-black">{formatKes(selectedDetailDeposit)}</p>
                 </div>
+                <div className={`p-4 rounded-2xl border ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
+                  <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1.5">Tenant Status</p>
+                  <p className={`font-bold ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{selectedTenantForDetails.status === 'ARCHIVED' ? 'Archived' : 'Active'}</p>
+                </div>
               </div>
 
               <div>
-                <h4 className={`font-extrabold text-lg mb-3 border-b pb-3 ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>Outstanding Balances</h4>
-                <div className="flex gap-4">
-                  <div className="flex-1">
-                    <p className="text-xs text-gray-500 font-bold uppercase tracking-wider mb-1">Rent Arrears</p>
-                    <p className={`font-mono text-xl font-black ${selectedDetailRentDue > 0 ? (theme === 'dark' ? 'text-rose-500' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-500' : 'text-emerald-600')}`}>{formatKes(selectedDetailRentDue)}</p>
-                  </div>
-                  <div className="flex-1">
-                    <p className="text-xs text-gray-500 font-bold uppercase tracking-wider mb-1">Water Arrears</p>
-                    <p className={`font-mono text-xl font-black ${selectedDetailWaterDue > 0 ? (theme === 'dark' ? 'text-rose-500' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-500' : 'text-emerald-600')}`}>{formatKes(selectedDetailWaterDue)}</p>
-                  </div>
+                <h4 className={`font-extrabold text-lg mb-3 border-b pb-3 ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>Outstanding Balance · All Recorded Months</h4>
+                <div className="grid grid-cols-3 gap-3">
+                  {[
+                    ['Rent Arrears', selectedTenantArrears.rent],
+                    ['Water Arrears', selectedTenantArrears.water],
+                    ['Total Owed', selectedTenantArrears.total],
+                  ].map(([label, amount]) => (
+                    <div key={label} className={`min-w-0 rounded-xl border p-3 ${theme === 'dark' ? 'border-slate-800 bg-slate-950' : 'border-[#E8DFCE] bg-[#F4EFE6]'}`}>
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500">{label}</p>
+                      <p className={`mt-1 break-words font-mono text-sm font-black sm:text-lg ${Number(amount) > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-600') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>{formatKes(amount)}</p>
+                    </div>
+                  ))}
                 </div>
+                <p className="mt-2 text-xs text-gray-500">The total adds only the unpaid portion of each saved monthly bill ({selectedTenantArrears.recordedMonths} recorded bills).</p>
               </div>
+
+              <section aria-labelledby="tenant-bill-history-heading">
+                <div className={`mb-3 border-b pb-3 ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>
+                  <h4 id="tenant-bill-history-heading" className="font-extrabold text-lg">Bills & Payments by Month</h4>
+                  <p className="mt-1 text-xs text-gray-500">Each month shows its own billed, paid, and remaining rent and water amounts.</p>
+                </div>
+                {selectedTenantBillHistory.length === 0 ? (
+                  <p className={`rounded-xl border border-dashed p-5 text-center text-sm text-gray-500 ${theme === 'dark' ? 'border-slate-700' : 'border-[#DCD4C6]'}`}>No monthly bills have been recorded for this tenant yet.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {selectedTenantBillHistory.map(bill => {
+                      const totalBilled = Number(bill.expectedRent || 0) + Number(bill.expectedWater || 0);
+                      const totalPaid = Number(bill.paidRent || 0) + Number(bill.paidWater || 0);
+                      const monthLabel = bill.billingCycle?.month || bill.month || `Billing cycle ${bill.cycleId}`;
+                      const isCurrentMonth = bill.cycleId === activeCycle?.id;
+                      return (
+                        <article key={bill.id || `${bill.tenantId}_${bill.cycleId}`} className={`rounded-xl border p-4 ${theme === 'dark' ? 'border-slate-800 bg-slate-950' : 'border-[#E8DFCE] bg-[#F4EFE6]'}`}>
+                          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                            <h5 className="font-bold">{monthLabel}{isCurrentMonth ? ' · Current month' : ''}</h5>
+                            <span className={`rounded-full px-2.5 py-1 text-xs font-bold ${bill.totalDue > 0 ? (theme === 'dark' ? 'bg-rose-500/10 text-rose-400' : 'bg-rose-100 text-rose-700') : (theme === 'dark' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-emerald-100 text-emerald-700')}`}>{bill.totalDue > 0 ? `${formatKes(bill.totalDue)} due` : 'Paid'}</span>
+                          </div>
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            {[
+                              ['Rent', bill.expectedRent, bill.paidRent, bill.rentDue],
+                              ['Water', bill.expectedWater, bill.paidWater, bill.waterDue],
+                            ].map(([charge, billed, paid, due]) => (
+                              <div key={charge} className={`rounded-lg border p-3 ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>
+                                <p className="text-xs font-bold uppercase tracking-wider text-gray-500">{charge}</p>
+                                <p className="mt-1 text-xs text-gray-500">Billed <strong className={theme === 'dark' ? 'text-slate-200' : 'text-gray-800'}>{formatKes(billed)}</strong> · Paid <strong className={theme === 'dark' ? 'text-slate-200' : 'text-gray-800'}>{formatKes(paid)}</strong></p>
+                                <p className={`mt-1 text-xs font-bold ${Number(due) > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}`}>Still owed: {formatKes(due)}</p>
+                              </div>
+                            ))}
+                          </div>
+                          <div className={`mt-3 flex flex-wrap justify-between gap-2 border-t pt-3 text-xs ${theme === 'dark' ? 'border-slate-800 text-slate-400' : 'border-[#DCD4C6] text-gray-600'}`}>
+                            <span>Total billed {formatKes(totalBilled)}</span>
+                            <span>Total paid {formatKes(totalPaid)}</span>
+                            <strong className={bill.totalDue > 0 ? (theme === 'dark' ? 'text-rose-400' : 'text-rose-700') : (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700')}>Balance {formatKes(bill.totalDue)}</strong>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
 
               {(() => {
                 const tenantRepairs = repairs.filter(r => r.houseId === selectedTenantForDetails.houseId && r.status === 'OPEN');
