@@ -1,15 +1,15 @@
 {
-  "tag_name": "v1.6.9",
-  "html_url": "https://github.com/vivianchege/rental-app/releases/tag/v1.6.9",
-  "body": "## Fixed\r\n- Fixed Firestore authorization for landlord payment transactions and historical tenant bills, including missing past-month bill rows.\r\n- Kept save errors visible inside the payment or past-bill dialog that produced them, with scrolling on short screens.\r\n- Preserved workspace checks and landlord-only access for editing historical bills.\r\n\r\n## Android downloads\r\n- Android 10 and newer: `Ruiru-Rentals-1.6.9-Android-10-plus.apk`\r\n- Android 7–9: `Ruiru-Rentals-1.6.9-Android-7-to-9.apk`\r\n",
+  "tag_name": "v1.7.0",
+  "html_url": "https://github.com/vivianchege/rental-app/releases/tag/v1.7.0",
+  "body": "## Improvements\n- Added a phone layout, a compact laptop/tablet layout with a menu button, and a full desktop sidebar layout.\n- Navigating to another section closes the current tenant or detail dialog; the dialog close button remains available.\n- Managers can create or edit rent and water charges for the open billing month. Closed-month bill edits stay landlord-only.\n- Landlords can adjust a manager-submitted payment's amount, category, method, and date, then add its required unique reference before confirming it.\n- Confirmed payment allocations and the related tenant balances are checked together by Firestore rules.\n\n## Android downloads\n- Android 10 and newer: `Ruiru-Rentals-1.7.0-Android-10-plus.apk`\n- Android 7–9: `Ruiru-Rentals-1.7.0-Android-7-to-9.apk`\n",
   "assets": [
     {
-      "name": "Ruiru-Rentals-1.6.9-Android-10-plus.apk",
-      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.6.9/Ruiru-Rentals-1.6.9-Android-10-plus.apk"
+      "name": "Ruiru-Rentals-1.7.0-Android-10-plus.apk",
+      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.7.0/Ruiru-Rentals-1.7.0-Android-10-plus.apk"
     },
     {
-      "name": "Ruiru-Rentals-1.6.9-Android-7-to-9.apk",
-      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.6.9/Ruiru-Rentals-1.6.9-Android-7-to-9.apk"
+      "name": "Ruiru-Rentals-1.7.0-Android-7-to-9.apk",
+      "browser_download_url": "https://github.com/vivianchege/rental-app/releases/download/v1.7.0/Ruiru-Rentals-1.7.0-Android-7-to-9.apk"
     }
   ]
 }
