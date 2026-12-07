@@ -105,16 +105,16 @@ service cloud.firestore {
       let billingCyclePath = /databases/$(database)/documents/artifacts/$(appId)/public/data/billingCycles/$(paymentData.cycleId);
       let tenantCyclePath = /databases/$(database)/documents/artifacts/$(appId)/public/data/tenantCycles/$(tenantCycleId);
       let tenantPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/tenants/$(paymentData.tenantId);
-      return exists(billingCyclePath) &&
-        get(billingCyclePath).data.status == 'OPEN' &&
-        (sameWorkspace(get(billingCyclePath).data) || (isLegacyManager() && legacyRecord(get(billingCyclePath).data))) &&
-        exists(tenantPath) &&
-        (sameWorkspace(get(tenantPath).data) || (isLegacyManager() && legacyRecord(get(tenantPath).data))) &&
-        exists(tenantCyclePath) &&
-        get(tenantCyclePath).data.tenantId == paymentData.tenantId &&
-        get(tenantCyclePath).data.cycleId == paymentData.cycleId &&
-        tenantBillChargesEnteredForPayment(paymentData, get(tenantCyclePath).data) &&
-        (sameWorkspace(get(tenantCyclePath).data) || (isLegacyManager() && legacyRecord(get(tenantCyclePath).data)));
+      let billingCycle = exists(billingCyclePath) ? get(billingCyclePath).data : {};
+      let tenant = exists(tenantPath) ? get(tenantPath).data : {};
+      let tenantCycle = exists(tenantCyclePath) ? get(tenantCyclePath).data : {};
+      return billingCycle.get('status', '') == 'OPEN' &&
+        billingCycle.get('workspaceId', 'main-workspace') == paymentData.workspaceId &&
+        tenant.get('workspaceId', 'main-workspace') == paymentData.workspaceId &&
+        tenantCycle.get('tenantId', '') == paymentData.tenantId &&
+        tenantCycle.get('cycleId', '') == paymentData.cycleId &&
+        tenantBillChargesEnteredForPayment(paymentData, tenantCycle) &&
+        tenantCycle.get('workspaceId', 'main-workspace') == paymentData.workspaceId;
     }
 
     function tenantBillChargesEnteredForPayment(paymentData, tenantCycleData) {
@@ -691,6 +691,30 @@ service cloud.firestore {
           (isLegacyLandlord() && legacyRecord(getAfter(billingCyclePath).data)));
     }
 
+    function managerCanCreateOpenTenantCycle(appId, recordId) {
+      let data = request.resource.data;
+      let billingCyclePath = /databases/$(database)/documents/artifacts/$(appId)/public/data/billingCycles/$(data.cycleId);
+      let tenantPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/tenants/$(data.tenantId);
+      let housePath = /databases/$(database)/documents/artifacts/$(appId)/public/data/houses/$(data.houseId);
+      return isValidTenantCycle(data, recordId) &&
+        data.createdBy == request.auth.uid &&
+        data.updatedBy == request.auth.uid &&
+        data.houseId is string && data.houseId.size() > 0 &&
+        data.paidRent == 0 && data.paidWater == 0 &&
+        tenantCycleStatusMatchesBalances(data) &&
+        exists(billingCyclePath) && get(billingCyclePath).data.status == 'OPEN' &&
+        get(billingCyclePath).data.get('workspaceId', 'main-workspace') == data.workspaceId &&
+        exists(tenantPath) &&
+        get(tenantPath).data.get('workspaceId', 'main-workspace') == data.workspaceId &&
+        get(tenantPath).data.name == data.tenantName &&
+        get(tenantPath).data.houseId == data.houseId &&
+        (!('status' in get(tenantPath).data) || get(tenantPath).data.status == 'ACTIVE') &&
+        !('archivedAt' in get(tenantPath).data) &&
+        exists(housePath) &&
+        get(housePath).data.get('workspaceId', 'main-workspace') == data.workspaceId &&
+        get(housePath).data.status == 'OCCUPIED';
+    }
+
     function tenantCycleParentIsOpen(appId, data) {
       let billingCyclePath = /databases/$(database)/documents/artifacts/$(appId)/public/data/billingCycles/$(data.cycleId);
       return exists(billingCyclePath) && get(billingCyclePath).data.status == 'OPEN' &&
@@ -718,6 +742,8 @@ service cloud.firestore {
       let before = resource.data;
       let data = request.resource.data;
       let paymentPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/payments/$(data.lastPaymentId);
+      let paymentExists = existsAfter(paymentPath);
+      let payment = paymentExists ? getAfter(paymentPath).data : {};
       return data.keys().hasAll([
           'tenantId', 'cycleId', 'tenantName', 'houseId', 'expectedRent', 'expectedWater',
           'paidRent', 'paidWater', 'status'
@@ -737,15 +763,12 @@ service cloud.firestore {
         data.lastPaymentId is string && data.lastPaymentId.size() > 0 && data.lastPaymentId.size() <= 128 &&
         data.lastPaymentId != (('lastPaymentId' in before) ? before.lastPaymentId : '') &&
         data.updatedBy == request.auth.uid &&
-        existsAfter(paymentPath) &&
-        getAfter(paymentPath).data.status == 'CONFIRMED' &&
-        getAfter(paymentPath).data.tenantId == before.tenantId &&
-        getAfter(paymentPath).data.cycleId == before.cycleId &&
-        getAfter(paymentPath).data.appliedRent == data.paidRent - before.paidRent &&
-        getAfter(paymentPath).data.appliedWater == data.paidWater - before.paidWater &&
-        (getAfter(paymentPath).data.createdBy == request.auth.uid ||
-          getAfter(paymentPath).data.updatedBy == request.auth.uid) &&
-        paymentMatchesTenantCycleWorkspace(getAfter(paymentPath).data, before) &&
+        paymentExists && payment.status == 'CONFIRMED' &&
+        payment.tenantId == before.tenantId && payment.cycleId == before.cycleId &&
+        payment.appliedRent == data.paidRent - before.paidRent &&
+        payment.appliedWater == data.paidWater - before.paidWater &&
+        (payment.createdBy == request.auth.uid || payment.updatedBy == request.auth.uid) &&
+        paymentMatchesTenantCycleWorkspace(payment, before) &&
         (parentIsClosed
           ? closedTenantCycleStatusMatchesBalances(data)
           : tenantCycleStatusMatchesBalances(data));
@@ -839,11 +862,27 @@ service cloud.firestore {
           request.resource.data.status == 'RESOLVED' &&
           request.resource.data.cost is number && request.resource.data.cost >= 0 && request.resource.data.cost <= 1000000000000 &&
           request.resource.data.resolvedAt is string && request.resource.data.resolvedAt.size() <= 40) ||
-        (collectionName == 'tenantCycles' &&
-          isValidTenantCycle(request.resource.data, recordId) &&
-          tenantCycleParentIsOpen(appId, request.resource.data) &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['expectedWater', 'status', 'updatedBy']) &&
-          tenantCycleStatusMatchesBalances(request.resource.data));
+        false;
+    }
+
+    function managerCanUpdateOpenTenantCycle(appId, recordId) {
+      let data = request.resource.data;
+      let tenantPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/tenants/$(data.tenantId);
+      return isValidTenantCycle(data, recordId) &&
+        tenantCycleParentIsOpen(appId, data) &&
+        exists(tenantPath) &&
+        get(tenantPath).data.get('workspaceId', 'main-workspace') == data.workspaceId &&
+        get(tenantPath).data.name == data.tenantName &&
+        get(tenantPath).data.houseId == data.houseId &&
+        (!('status' in get(tenantPath).data) || get(tenantPath).data.status == 'ACTIVE') &&
+        !('archivedAt' in get(tenantPath).data) &&
+        data.expectedRent >= data.paidRent &&
+        data.expectedWater >= data.paidWater &&
+        data.updatedBy == request.auth.uid &&
+        data.diff(resource.data).affectedKeys().hasOnly([
+          'expectedRent', 'expectedWater', 'status', 'updatedBy', 'updatedAt'
+        ]) &&
+        tenantCycleStatusMatchesBalances(data);
     }
 
     function isValidGarbageLog(data) {
@@ -886,14 +925,33 @@ service cloud.firestore {
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'closedAt', 'updatedBy'])) ||
         (collectionName == 'tenantCycles' && landlordOpenTenantCycleUpdateIsValid(appId, recordId)) ||
         (collectionName == 'tenantCycles' && landlordClosedTenantCycleUpdateIsValid(appId, recordId)) ||
-        (collectionName == 'payments' &&
-          isValidPayment(request.resource.data) &&
-          resource.data.status == 'PENDING' && request.resource.data.status == 'CONFIRMED' &&
-          request.resource.data.updatedBy == request.auth.uid &&
-          paymentCycleIsOpen(appId, request.resource.data) &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'messageCode', 'appliedRent', 'appliedWater', 'excessAmount', 'updatedBy'
-          ]));
+        (collectionName == 'payments' && landlordManagerPaymentConfirmationIsValid(appId));
+    }
+
+    function landlordManagerPaymentConfirmationIsValid(appId) {
+      let before = resource.data;
+      let data = request.resource.data;
+      return before.status == 'PENDING' && before.loggedBy == 'MANAGER' &&
+        data.status == 'CONFIRMED' && data.loggedBy == 'MANAGER' &&
+        data.updatedBy == request.auth.uid &&
+        data.tenantId == before.tenantId && data.tenantName == before.tenantName &&
+        data.cycleId == before.cycleId && data.workspaceId == before.workspaceId &&
+        data.createdBy == before.createdBy &&
+        data.amount is number && data.amount > 0 && data.amount <= 1000000000000 &&
+        data.type in ['RENT', 'WATER', 'COMBINED'] &&
+        data.method is string && data.method.size() > 0 && data.method.size() <= 40 &&
+        !data.method.matches('(?i)^cash$') &&
+        data.date is string && data.date.size() > 0 && data.date.size() <= 40 &&
+        data.messageCode is string && data.messageCode.size() > 0 && data.messageCode.size() <= 100 &&
+        data.messageCode != 'N/A' &&
+        data.appliedRent is number && data.appliedRent >= 0 && data.appliedRent <= data.amount &&
+        data.appliedWater is number && data.appliedWater >= 0 && data.appliedWater <= data.amount &&
+        data.excessAmount is number && data.excessAmount >= 0 && data.excessAmount <= data.amount &&
+        math.abs(data.amount - data.appliedRent - data.appliedWater - data.excessAmount) <= 0.01 &&
+        data.diff(before).affectedKeys().hasOnly([
+          'amount', 'type', 'method', 'date', 'status', 'messageCode',
+          'appliedRent', 'appliedWater', 'excessAmount', 'updatedBy'
+        ]) && paymentCycleIsOpen(appId, data);
     }
 
     match /users/{userId} {
@@ -918,61 +976,74 @@ service cloud.firestore {
     match /artifacts/{appId}/public/data/{collectionName}/{recordId} {
       // Legacy accounts still use unfiltered collection queries. Keep their temporary
       // compatibility access until the old records and queries are migrated to workspace filters.
-      // Proposed tenant detail edits and bill changes remain landlord-only.
-      allow read: if (collectionName == 'tenantChangeRequests' &&
-          (isLegacyLandlord() || (isLandlord() && sameWorkspace(resource.data)) ||
-            (isManager() && resource.data.createdBy == request.auth.uid &&
-              resource.data.action in ['CREATE_TENANT', 'DELETE_TENANT', 'UPDATE_TENANT', 'UPDATE_TENANT_BILL'] &&
-              (sameWorkspace(resource.data) || (isLegacyManager() && legacyRecord(resource.data)))))) ||
-        (collectionName != 'tenantChangeRequests' &&
-          (isLegacyLandlord() ||
-            (isManager() && managerCollectionAllowed(collectionName) &&
-              (isLegacyManager() || sameWorkspace(resource.data))) ||
-            (isLandlord() && sameWorkspace(resource.data))));
+      // Past-month bill changes and tenant detail edits remain landlord-only.
+      // Managers may only enter or adjust bills on the current open billing cycle.
+      allow read: if resource == null
+        ? ((isLandlord() && collectionName in ['tenantCycles', 'paymentReferences']) ||
+           (isManager() && collectionName in ['tenantCycles', 'paymentReferences']))
+        : ((collectionName == 'tenantChangeRequests' &&
+            (isLegacyLandlord() || (isLandlord() && sameWorkspace(resource.data)) ||
+              (isManager() && resource.data.createdBy == request.auth.uid &&
+                resource.data.action in ['CREATE_TENANT', 'DELETE_TENANT', 'UPDATE_TENANT', 'UPDATE_TENANT_BILL'] &&
+                (sameWorkspace(resource.data) || (isLegacyManager() && legacyRecord(resource.data)))))) ||
+          (collectionName != 'tenantChangeRequests' &&
+            (isLegacyLandlord() ||
+              (isManager() && managerCollectionAllowed(collectionName) &&
+                (isLegacyManager() || sameWorkspace(resource.data))) ||
+              (isLandlord() && sameWorkspace(resource.data)))));
 
-      // Transactions must be able to check that an unused payment reference or a
-      // missing historical tenant-cycle row does not exist before creating it.
-      // This grants landlords only a single-document existence check; list access
-      // and reads of existing records remain workspace-scoped above.
-      allow get: if resource == null &&
-        ((isLandlord() && collectionName in ['tenantCycles', 'paymentReferences']) ||
-         (isManager() && collectionName == 'paymentReferences'));
+      allow create: if (isManager() && collectionName in ['tenantCycles', 'payments'])
+        ? (sameWorkspace(request.resource.data) &&
+          (collectionName == 'tenantCycles'
+            ? managerCanCreateOpenTenantCycle(appId, recordId)
+            : (request.resource.data.createdBy == request.auth.uid && managerPaymentCreateIsPending(appId))))
+        : ((isLandlord() &&
+            sameWorkspace(request.resource.data) &&
+            request.resource.data.createdBy == request.auth.uid &&
+            isValidCollectionCreate(collectionName, appId, request.resource.data, recordId)) ||
+          (isManager() &&
+            managerCanCreate(collectionName) &&
+            sameWorkspace(request.resource.data) &&
+            request.resource.data.createdBy == request.auth.uid &&
+            !isCycleCollection(collectionName) &&
+            (collectionName != 'garbageLogs' || isValidGarbageLog(request.resource.data)) &&
+            (collectionName != 'tenantChangeRequests' || isValidTenantChangeRequestCreate(appId, request.resource.data)) &&
+            (collectionName != 'payments' || managerPaymentCreateIsPending(appId))));
 
-      allow create: if
-        (isLandlord() &&
-          sameWorkspace(request.resource.data) &&
-          request.resource.data.createdBy == request.auth.uid &&
-          isValidCollectionCreate(collectionName, appId, request.resource.data, recordId)) ||
-        (isManager() &&
-          managerCanCreate(collectionName) &&
-          sameWorkspace(request.resource.data) &&
-          request.resource.data.createdBy == request.auth.uid &&
-          !isCycleCollection(collectionName) &&
-          (collectionName != 'garbageLogs' || isValidGarbageLog(request.resource.data)) &&
-          (collectionName != 'tenantChangeRequests' || isValidTenantChangeRequestCreate(appId, request.resource.data)) &&
-          (collectionName != 'payments' || managerPaymentCreateIsPending(appId)));
-
-      allow update: if
-        (isLandlord() &&
-          (sameWorkspace(resource.data) || (isLegacyLandlord() && legacyRecord(resource.data))) &&
-          (sameWorkspace(request.resource.data) || (isLegacyLandlord() && legacyRecord(request.resource.data))) &&
-          (collectionName != 'notifications' || notificationWriteIsWorkspaceScoped(resource.data, request.resource.data)) &&
-          request.resource.data.updatedBy == request.auth.uid &&
-          (collectionName != 'tenants' || tenantPricingUpdateIsValid(appId)) &&
-          (collectionName != 'tenantChangeRequests' || tenantChangeRequestUpdateIsValid(appId)) &&
-          (cycleUpdateIsValid(collectionName, appId, recordId) ||
-            (collectionName == 'tenantCycles' && tenantCycleResetIsValid(appId, recordId)))) ||
-        (isManager() &&
-          managerCollectionAllowed(collectionName) &&
-          collectionName != 'tenants' &&
-          collectionName != 'billingCycles' &&
-          collectionName != 'tenantChangeRequests' &&
-          (sameWorkspace(resource.data) || (isLegacyManager() && legacyRecord(resource.data))) &&
+      allow update: if (isManager() && collectionName == 'tenantCycles')
+        ? ((sameWorkspace(resource.data) || (isLegacyManager() && legacyRecord(resource.data))) &&
           (sameWorkspace(request.resource.data) || (isLegacyManager() && legacyRecord(request.resource.data))) &&
-          (collectionName != 'notifications' || notificationWriteIsWorkspaceScoped(resource.data, request.resource.data)) &&
-          request.resource.data.updatedBy == request.auth.uid &&
-          cycleUpdateIsValid(collectionName, appId, recordId) &&
-          managerCanUpdateRecord(collectionName, appId, recordId));
+          managerCanUpdateOpenTenantCycle(appId, recordId))
+        : (collectionName == 'payments'
+          ? (isLandlord() &&
+            (sameWorkspace(resource.data) || (isLegacyLandlord() && legacyRecord(resource.data))) &&
+            (sameWorkspace(request.resource.data) || (isLegacyLandlord() && legacyRecord(request.resource.data))) &&
+            request.resource.data.updatedBy == request.auth.uid &&
+            cycleUpdateIsValid(collectionName, appId, recordId))
+          : ((isLandlord() && collectionName == 'tenantCycles')
+            ? ((sameWorkspace(resource.data) || (isLegacyLandlord() && legacyRecord(resource.data))) &&
+              (sameWorkspace(request.resource.data) || (isLegacyLandlord() && legacyRecord(request.resource.data))) &&
+              request.resource.data.updatedBy == request.auth.uid &&
+              (cycleUpdateIsValid(collectionName, appId, recordId) || tenantCycleResetIsValid(appId, recordId)))
+            : ((isLandlord() &&
+                (sameWorkspace(resource.data) || (isLegacyLandlord() && legacyRecord(resource.data))) &&
+                (sameWorkspace(request.resource.data) || (isLegacyLandlord() && legacyRecord(request.resource.data))) &&
+                (collectionName != 'notifications' || notificationWriteIsWorkspaceScoped(resource.data, request.resource.data)) &&
+                request.resource.data.updatedBy == request.auth.uid &&
+                (collectionName != 'tenants' || tenantPricingUpdateIsValid(appId)) &&
+                (collectionName != 'tenantChangeRequests' || tenantChangeRequestUpdateIsValid(appId)) &&
+                cycleUpdateIsValid(collectionName, appId, recordId)) ||
+              (isManager() &&
+                managerCollectionAllowed(collectionName) &&
+                collectionName != 'tenants' &&
+                collectionName != 'billingCycles' &&
+                collectionName != 'tenantChangeRequests' &&
+                (sameWorkspace(resource.data) || (isLegacyManager() && legacyRecord(resource.data))) &&
+                (sameWorkspace(request.resource.data) || (isLegacyManager() && legacyRecord(request.resource.data))) &&
+                (collectionName != 'notifications' || notificationWriteIsWorkspaceScoped(resource.data, request.resource.data)) &&
+                request.resource.data.updatedBy == request.auth.uid &&
+                cycleUpdateIsValid(collectionName, appId, recordId) &&
+                managerCanUpdateRecord(collectionName, appId, recordId)))));
 
       allow delete: if isLandlord() &&
         collectionName in ['payments', 'paymentReferences', 'repairs', 'septicLogs', 'garbageLogs', 'masterWaterBills'] &&

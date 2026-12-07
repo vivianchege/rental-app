@@ -7,10 +7,12 @@ Ruiru Rentals is a React and Capacitor property-management app for landlords and
 - Landlord and manager workspaces with role-based access.
 - Managers can submit new-tenant, tenant-removal, tenant-detail, and past-bill requests. The landlord reviews each request before protected records change. Manager detail edits keep the unit assignment read-only; removal keeps payment and billing history for audit.
 - Houses and units, tenant directory, rent and water billing, payment ledger, expenses, utilities, maintenance, reports, and activity history.
-- Past-month billing entry for the landlord and manager rent/water logging with landlord review.
+- Landlords can edit past-month bills; managers can enter or correct rent and water charges for the open month. Water is recorded against the preceding water-service month.
+- Manager-entered payments remain pending until the landlord reviews the amount, payment type, method, date, and required transaction reference.
 - Repairs & Operations includes house repairs, septic cleanouts, and a garbage collection log. Managers can record pickups; recorded collection costs are included in operating expense totals.
 - Payment reference checks: landlord-entered payments require a reference; managers can submit a pending payment without one, but the landlord must enter a reference before confirming it. References cannot be reused. Cash is not offered as a rent-payment method.
-- Responsive light and dark themes, with the Ruiru Rentals logo in the Android app drawer.
+- Responsive light and dark themes, with phone, compact laptop/tablet, and desktop layouts. Open detail dialogs close when the user navigates to another section, and keep their explicit close button.
+- The Android app includes the Ruiru Rentals logo in the app drawer.
 - Shared workspace notifications for rental, payment, maintenance, utility, and account changes, plus one daily follow-up reminder for a randomly selected tenant with a large balance.
 - A role-aware rental assistant with Auto, Quick, and Detailed answer styles. It reads workspace data on the server, keeps a conversation history, summarizes the latest 18 closed billing months, and lets the landlord ask about managers' recent activity and assistant conversations. It can review one attached rental-list photo after an explicit consent warning, but it cannot change records. Managers can see only their own assistant history and permitted rental records.
 - Native Google sign-in in Android and browser Google sign-in on the website.
@@ -94,9 +96,9 @@ The package name is `ke.co.houseapprentals`. Both builds support Android 7.0+ (A
 
 ### Download
 
-- Current release: **v1.6.9**. Historical months list tenants with no bill row; landlord edits can create or correct those bills, while manager requests still require landlord approval. The super-admin account keeps landlord access when role metadata conflicts. Deposit arrears are editable separately from rent and water and are included in tenant balances. This release also keeps payment and past-bill errors visible inside the dialog that generated them and corrects the Firestore authorization checks for landlord payment and historical-bill transactions.
-- [Android 10 and newer](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.9-Android-10-plus.apk)
-- [Android 7–9, including Galaxy S8](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.6.9-Android-7-to-9.apk)
+- Current release: **v1.7.0**. Managers can enter or correct rent and water bills for the open month, while closed-month edits remain landlord-only. Landlords can correct pending payment details and must add a unique transaction reference before confirming; confirmed amounts and rent/water allocations update together. Navigation now has phone, compact laptop/tablet, and desktop layouts, and changing sections closes an open tenant/detail dialog.
+- [Android 10 and newer](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.7.0-Android-10-plus.apk)
+- [Android 7–9, including Galaxy S8](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.7.0-Android-7-to-9.apk)
 
 The Android 7–9 variant was previously smoke-tested on an Android 9 Samsung SM-J337A handset. Record a fresh device smoke check for each release before describing it as verified on a physical phone.
 

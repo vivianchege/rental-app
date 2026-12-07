@@ -361,7 +361,7 @@ export default function App() {
         topOverlay.click();
         return;
       }
-      if (activeTab !== 'dashboard') setActiveTab('dashboard');
+      if (activeTab !== 'dashboard') navigateTo('dashboard');
     }).then(listener => {
       if (disposed) void listener.remove();
       else registration = listener;
@@ -373,11 +373,25 @@ export default function App() {
   }, [activeTab]);
   const [loading, setLoading] = useState(() => Boolean(auth));
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  useEffect(() => {
+    const desktopViewport = window.matchMedia('(min-width: 1024px)');
+    const closeDrawerOnDesktop = () => {
+      if (desktopViewport.matches) setSidebarOpen(false);
+    };
+    closeDrawerOnDesktop();
+    if (desktopViewport.addEventListener) desktopViewport.addEventListener('change', closeDrawerOnDesktop);
+    else desktopViewport.addListener(closeDrawerOnDesktop);
+    return () => {
+      if (desktopViewport.removeEventListener) desktopViewport.removeEventListener('change', closeDrawerOnDesktop);
+      else desktopViewport.removeListener(closeDrawerOnDesktop);
+    };
+  }, []);
   const [globalSearch, setGlobalSearch] = useState('');
   const [toastMessage, setToastMessage] = useState('');
   // Global states for errors and visual loading states
   const [isProcessing, setIsProcessing] = useState(false);
   const [modalError, setModalError] = useState('');
+  const [paymentApprovalErrors, setPaymentApprovalErrors] = useState({});
   const [syncIssues, setSyncIssues] = useState([]);
   const [confirmationAction, setConfirmationAction] = useState(null);
   const [isCycleModalOpen, setIsCycleModalOpen] = useState(false);
@@ -961,7 +975,7 @@ export default function App() {
             workspaceId: LEGACY_ROLE_BY_UID[currentUser.uid] ? DEFAULT_WORKSPACE_ID : profile.workspaceId,
           });
           setRole(resolvedRole);
-          setActiveTab('dashboard');
+          navigateTo('dashboard');
           if (db) {
             void addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'auditLogs'), {
               workspaceId: profile.workspaceId || (LEGACY_ROLE_BY_UID[currentUser.uid] ? DEFAULT_WORKSPACE_ID : currentUser.uid),
@@ -1077,24 +1091,24 @@ export default function App() {
     if (action.type === 'tenant-bills') {
       const tenant = tenants.find(item => item.id === action.tenantId && item.status !== 'ARCHIVED' && !item.archivedAt);
       if (!tenant) return;
-      setActiveTab('tenants');
+      navigateTo('tenants');
       setSelectedTenantForDetails(tenant);
       return;
     }
 
     if (action.type === 'billing') {
       setSelectedDashboardCycleId('ACTIVE');
-      setActiveTab('billing');
+      navigateTo('billing');
       return;
     }
 
     if (action.type === 'utilities') {
-      setActiveTab('utilities');
+      navigateTo('utilities');
       return;
     }
 
     if (['septic', 'garbage', 'repairs'].includes(action.type)) {
-      setActiveTab('repairs');
+      navigateTo('repairs');
       const targetId = action.type === 'septic' ? 'septic-removal-logs'
         : action.type === 'garbage' ? 'garbage-collection-logs' : 'house-repair-logs';
       window.setTimeout(() => document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 150);
@@ -1336,8 +1350,7 @@ export default function App() {
       setFocusedBillingTenantId(notification.tenantId);
       setSelectedDashboardCycleId(notification.cycleId || 'ACTIVE');
     }
-    setActiveTab(nextTab);
-    setIsNotificationsOpen(false);
+    navigateTo(nextTab);
   };
 
   const handleAssistantImageSelection = async (event) => {
@@ -2448,13 +2461,28 @@ export default function App() {
     } catch (err) { setModalError(describeActionError(err, 'recording this payment')); } finally { setIsProcessing(false); }
   };
 
-  const handleConfirmPayment = async (payment, referenceInput) => {
+  const handleConfirmPayment = async (payment, approvalForm) => {
     if (!user || !db || role !== ROLES.LANDLORD || isProcessing) return;
     setIsProcessing(true);
-    setModalError('');
+    setPaymentApprovalErrors(current => {
+      const next = { ...current };
+      delete next[payment.id];
+      return next;
+    });
     try {
-      const messageCode = String(referenceInput || '').trim().toUpperCase();
+      const messageCode = String(approvalForm.get('messageCode') || '').trim().toUpperCase();
       if (!messageCode || messageCode === 'N/A') throw new Error('Enter a valid transaction reference before confirming this payment.');
+      const amount = parseMoney(approvalForm.get('amount'));
+      const type = String(approvalForm.get('type') || '').trim();
+      const method = String(approvalForm.get('method') || '').trim();
+      const paymentDateValue = String(approvalForm.get('paymentDate') || '').trim();
+      const paymentDate = new Date(`${paymentDateValue}T12:00:00`);
+      if (!['RENT', 'WATER', 'COMBINED'].includes(type)) throw new Error('Choose whether the payment covers rent, water, or both.');
+      if (!paymentMethods.includes(method)) throw new Error('Choose a supported non-cash payment method.');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDateValue) || Number.isNaN(paymentDate.getTime()) || paymentDate.toISOString().slice(0, 10) !== paymentDateValue) {
+        throw new Error('Enter a valid date for when this payment was received.');
+      }
+      const paymentDateIso = paymentDate.toISOString();
       const paymentRef = doc(db, 'artifacts', appId, 'public', 'data', 'payments', payment.id);
       const tenantRef = doc(db, 'artifacts', appId, 'public', 'data', 'tenants', payment.tenantId);
       const referenceRef = doc(db, 'artifacts', appId, 'public', 'data', 'paymentReferences', encodeURIComponent(messageCode));
@@ -2483,8 +2511,8 @@ export default function App() {
         const currentTenant = tenantSnapshot.data();
         const currentCycleTenant = cycleTenantSnapshot.data();
         const allocation = allocatePayment(
-          currentPayment.amount,
-          currentPayment.type,
+          amount,
+          type,
           Number(currentCycleTenant.expectedRent || 0) - Number(currentCycleTenant.paidRent || 0),
           Number(currentCycleTenant.expectedWater || 0) - Number(currentCycleTenant.paidWater || 0)
         );
@@ -2494,7 +2522,14 @@ export default function App() {
           paidWater: Number(currentCycleTenant.paidWater || 0) + allocation.appliedWater,
         };
         transaction.update(paymentRef, {
-          status: 'CONFIRMED', messageCode, ...allocation, updatedBy: user.uid,
+          amount,
+          type,
+          method,
+          date: paymentDateIso,
+          status: 'CONFIRMED',
+          messageCode,
+          ...allocation,
+          updatedBy: user.uid,
         });
         if (!referenceSnapshot.exists()) {
           transaction.set(referenceRef, { ...recordDefaults(), paymentId: payment.id, reference: messageCode, createdAt: new Date().toISOString() });
@@ -2515,9 +2550,11 @@ export default function App() {
           updatedBy: user.uid,
         });
       }), 10000);
-      await recordAudit('PAYMENT_CONFIRMED', 'payment', payment.id, { tenantId: payment.tenantId, amount: payment.amount });
-      await writeWorkspaceNotification({ title: 'Payment confirmed', message: `${formatKes(payment.amount)} payment for ${payment.tenantName} was confirmed.`, action: 'PAYMENT_CONFIRMED', entity: 'payment', entityId: payment.id, tenantId: payment.tenantId, cycleId: payment.cycleId });
-    } catch (err) { setModalError(err.message); } finally { setIsProcessing(false); }
+      await recordAudit('PAYMENT_CONFIRMED', 'payment', payment.id, { tenantId: payment.tenantId, amount, type, method });
+      await writeWorkspaceNotification({ title: 'Payment confirmed', message: `${formatKes(amount)} ${type === 'COMBINED' ? 'rent and water' : type.toLowerCase()} payment for ${payment.tenantName} was confirmed.`, action: 'PAYMENT_CONFIRMED', entity: 'payment', entityId: payment.id, tenantId: payment.tenantId, cycleId: payment.cycleId });
+    } catch (err) {
+      setPaymentApprovalErrors(current => ({ ...current, [payment.id]: describeActionError(err, 'confirming this payment') }));
+    } finally { setIsProcessing(false); }
   };
 
   const handleAddExpense = async (e) => {
@@ -2684,11 +2721,12 @@ export default function App() {
 
   const handleUpdateBills = async (e) => {
     e.preventDefault();
-    if (!user || !db || !selectedTenant || !activeCycle || isProcessing) return;
+    if (!user || !db || !selectedTenant || !activeCycle || isProcessing || !canRecordRent || !canRecordWater) return;
     setIsProcessing(true);
     setModalError('');
     try {
       const formData = new FormData(e.target);
+      const rentShare = parseMoney(formData.get('rentShare'), { allowZero: true });
       const waterShare = parseMoney(formData.get('waterShare'), { allowZero: true });
       const cycleTenantId = tenantCycleDocumentId(selectedTenant.id, activeCycle.id);
       const cycleRef = documentRef('billingCycles', activeCycle.id);
@@ -2699,23 +2737,60 @@ export default function App() {
           transaction.get(cycleTenantRef),
         ]);
         if (!cycleSnapshot.exists() || cycleSnapshot.data().status !== 'OPEN') throw new Error('The billing cycle is no longer open. Refresh and try again.');
-        if (!cycleTenantSnapshot.exists()) throw new Error('This tenant is not set up in the active billing cycle yet.');
-        const currentCycleTenant = cycleTenantSnapshot.data();
-        const nextCycleTenant = {
-          ...currentCycleTenant,
-          expectedWater: waterShare,
-        };
-        transaction.update(cycleTenantRef, {
-          expectedWater: nextCycleTenant.expectedWater,
-          status: getCycleTenantStatus(nextCycleTenant),
-          updatedBy: user.uid,
-        });
+        const tenantRecord = selectedTenant;
+        if (tenantRecord.status === 'ARCHIVED' || tenantRecord.archivedAt) throw new Error('Bills can only be entered for an active tenant.');
+        const houseId = String(tenantRecord.houseId || '');
+        if (!houseId) throw new Error('Assign this tenant to a house before entering monthly bills.');
+
+        if (!cycleTenantSnapshot.exists()) {
+          const assignedHouse = houses.find(house => house.id === houseId);
+          if (!assignedHouse || assignedHouse.status !== 'OCCUPIED') {
+            throw new Error('The tenant’s assigned house is no longer marked occupied. Refresh and check the unit assignment.');
+          }
+        }
+
+        const now = new Date().toISOString();
+        if (cycleTenantSnapshot.exists()) {
+          const currentCycleTenant = cycleTenantSnapshot.data();
+          if (currentCycleTenant.tenantId !== selectedTenant.id || currentCycleTenant.cycleId !== activeCycle.id) {
+            throw new Error('The active bill does not match this tenant. Refresh the ledger and try again.');
+          }
+          if (rentShare < Number(currentCycleTenant.paidRent || 0) || waterShare < Number(currentCycleTenant.paidWater || 0)) {
+            throw new Error('A bill cannot be reduced below the amount already paid for that charge.');
+          }
+          const nextCycleTenant = { ...currentCycleTenant, expectedRent: rentShare, expectedWater: waterShare };
+          transaction.update(cycleTenantRef, {
+            expectedRent: rentShare,
+            expectedWater: waterShare,
+            status: getCycleTenantStatus(nextCycleTenant),
+            updatedBy: user.uid,
+            updatedAt: now,
+          });
+        } else {
+          const newCycleTenant = {
+            ...recordDefaults(),
+            tenantId: selectedTenant.id,
+            cycleId: activeCycle.id,
+            tenantName: String(tenantRecord.name || selectedTenant.name || '').trim(),
+            houseId,
+            expectedRent: rentShare,
+            expectedWater: waterShare,
+            paidRent: 0,
+            paidWater: 0,
+            status: 'OPEN',
+            createdAt: now,
+            updatedAt: now,
+          };
+          if (!newCycleTenant.tenantName) throw new Error('This tenant has no saved name. Update the tenant details before entering a bill.');
+          newCycleTenant.status = getCycleTenantStatus(newCycleTenant);
+          transaction.set(cycleTenantRef, newCycleTenant);
+        }
       }), 10000);
-      await recordAudit('TENANT_WATER_SHARE_SET', 'tenant', selectedTenant.id, { waterShare, cycleId: activeCycle.id });
-      await writeWorkspaceNotification({ title: 'Tenant water bill updated', message: `${selectedTenant.name}’s water charge was set to ${formatKes(waterShare)} for ${activeCycle.month}.`, action: 'TENANT_WATER_SHARE_SET', entity: 'tenant', entityId: selectedTenant.id, tenantId: selectedTenant.id, cycleId: activeCycle.id });
+      await recordAudit('TENANT_MONTHLY_BILL_SET', 'tenant', selectedTenant.id, { rentShare, waterShare, cycleId: activeCycle.id });
+      await writeWorkspaceNotification({ title: 'Tenant monthly bill updated', message: `${selectedTenant.name}’s rent for ${activeCycle.month} was set to ${formatKes(rentShare)} and water for ${activeWaterPeriod?.label || 'the prior month'} was set to ${formatKes(waterShare)}.`, action: 'TENANT_MONTHLY_BILL_SET', entity: 'tenant', entityId: selectedTenant.id, tenantId: selectedTenant.id, cycleId: activeCycle.id });
       closeAnyModal(setIsBillingModalOpen);
       setSelectedTenant(null);
-    } catch (err) { setModalError(describeActionError(err, 'updating this month’s tenant water bill')); } finally { setIsProcessing(false); }
+    } catch (err) { setModalError(describeActionError(err, 'saving this month’s rent and water bill')); } finally { setIsProcessing(false); }
   };
 
   const handleUpdateClosedCycleCharges = async (e) => {
@@ -3370,6 +3445,37 @@ export default function App() {
     return available.length ? available : ['M-Pesa', 'Bank Transfer', 'Other'];
   }, [userProfile]);
 
+  const navigateTo = (tabId) => {
+    setIsHouseModalOpen(false);
+    setSelectedHouseForEdit(null);
+    setIsTenantModalOpen(false);
+    setIsPaymentModalOpen(false);
+    setIsRepairModalOpen(false);
+    setIsBillingModalOpen(false);
+    setIsResolveRepairModalOpen(false);
+    setIsHistoryModalOpen(false);
+    setIsSepticModalOpen(false);
+    setIsGarbageModalOpen(false);
+    setIsWaterBillModalOpen(false);
+    setIsEditTenantModalOpen(false);
+    setIsExpenseModalOpen(false);
+    setIsCycleModalOpen(false);
+    setIsBackfillCycleModalOpen(false);
+    setIsCycleChargeModalOpen(false);
+    setIsNotificationsOpen(false);
+    setAssistantImageConsentOpen(false);
+    setAssistantImageCandidate(null);
+    setConfirmationAction(null);
+    setSelectedTenant(null);
+    setSelectedTenantCycleForEdit(null);
+    setSelectedTenantForDetails(null);
+    setSelectedRepair(null);
+    setModalError('');
+    setPaymentApprovalErrors({});
+    setSidebarOpen(false);
+    setActiveTab(tabId);
+  };
+
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, permission: PERMISSIONS.VIEW_DASHBOARD },
     { id: 'assistant', label: 'Rental assistant', icon: null, permission: PERMISSIONS.VIEW_DASHBOARD },
@@ -3611,18 +3717,18 @@ export default function App() {
           <img src="/HSlogo.png" alt="Logo" className={`w-8 h-8 rounded-full object-cover border ${theme === 'dark' ? 'border-slate-700' : 'border-gray-300'}`} />
           <h1 className="font-bold text-lg">Ruiru Rentals</h1>
         </div>
-        <button onClick={() => setSidebarOpen(!sidebarOpen)} className={`p-2 rounded-lg transition ${theme === 'dark' ? 'hover:bg-white/5' : 'hover:bg-black/5'}`}>
-          <Menu size={24} />
+        <button type="button" onClick={() => setSidebarOpen(!sidebarOpen)} aria-label={sidebarOpen ? 'Close navigation menu' : 'Open navigation menu'} aria-controls="main-navigation-sidebar" aria-expanded={sidebarOpen} className={`p-2 rounded-lg transition ${theme === 'dark' ? 'hover:bg-white/5' : 'hover:bg-black/5'}`}>
+          {sidebarOpen ? <X size={24} /> : <Menu size={24} />}
         </button>
       </div>
 
       {/* MOBILE OVERLAY */}
       {sidebarOpen && (
-        <div className="md:hidden fixed inset-0 bg-black/40 backdrop-blur-sm z-40 transition-opacity" onClick={() => setSidebarOpen(false)}></div>
+        <div className="lg:hidden fixed inset-0 bg-black/40 backdrop-blur-sm z-40 transition-opacity" onClick={() => setSidebarOpen(false)}></div>
       )}
 
       {/* SIDEBAR */}
-      <aside className={`fixed inset-y-0 left-0 transform ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'} md:relative md:translate-x-0 z-50 w-64 flex flex-col shrink-0 transition-transform duration-300 ease-in-out shadow-2xl md:shadow-none ${theme === 'dark' ? 'bg-slate-900 text-slate-300 border-r border-slate-800' : 'bg-[#F4EFE6] text-gray-800 border-r border-[#E8DFCE]'}`}>
+      <aside id="main-navigation-sidebar" className={`fixed inset-y-0 left-0 transform ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'} lg:relative lg:translate-x-0 z-50 w-64 flex flex-col shrink-0 transition-transform duration-300 ease-in-out shadow-2xl lg:shadow-none ${theme === 'dark' ? 'bg-slate-900 text-slate-300 border-r border-slate-800' : 'bg-[#F4EFE6] text-gray-800 border-r border-[#E8DFCE]'}`}>
         <div className={`p-6 border-b flex items-center justify-between ${theme === 'dark' ? 'border-slate-800' : 'border-black/5'}`}>
           <div className="flex items-center gap-3">
             <img src="/HSlogo.png" alt="Logo" className={`w-10 h-10 rounded-xl object-cover shadow-sm border ${theme === 'dark' ? 'border-slate-700' : 'border-gray-300'}`} />
@@ -3635,7 +3741,7 @@ export default function App() {
             <button type="button" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} className={`p-2 rounded-lg transition ${theme === 'light' ? 'bg-[#E8DFCE] text-gray-700 hover:bg-[#DCD4C6]' : 'bg-slate-800 text-amber-400 hover:text-white hover:bg-slate-700'}`}>
               {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
             </button>
-            <button className="md:hidden p-1 opacity-50 hover:opacity-100" onClick={() => setSidebarOpen(false)}><X size={20}/></button>
+            <button type="button" aria-label="Close navigation menu" className="lg:hidden p-1 opacity-50 hover:opacity-100" onClick={() => setSidebarOpen(false)}><X size={20}/></button>
           </div>
         </div>
         
@@ -3643,7 +3749,7 @@ export default function App() {
           {navItems.filter(item => can(item.permission)).map(item => {
             const Icon = item.icon;
             return (
-              <button key={item.id} onClick={() => { setActiveTab(item.id); setSidebarOpen(false); }} className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-sm font-semibold transition-all ${activeTab === item.id ? 'bg-gray-800 text-white shadow-sm' : theme === 'dark' ? 'hover:bg-slate-800 text-slate-400' : 'hover:bg-[#E8DFCE] text-gray-600'}`} aria-current={activeTab === item.id ? 'page' : undefined}>
+              <button key={item.id} onClick={() => navigateTo(item.id)} className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-sm font-semibold transition-all ${activeTab === item.id ? 'bg-gray-800 text-white shadow-sm' : theme === 'dark' ? 'hover:bg-slate-800 text-slate-400' : 'hover:bg-[#E8DFCE] text-gray-600'}`} aria-current={activeTab === item.id ? 'page' : undefined}>
                 <span className="flex items-center gap-3">{item.id === 'assistant' ? <img src={RUIRU_LOGO_SRC} alt="" className="h-[18px] w-[18px] rounded object-cover" /> : <Icon size={17} aria-hidden="true" />} {item.label}</span>
                 {item.badge > 0 && <span className="bg-amber-600 text-white text-[10px] px-1.5 py-0.5 rounded-full font-bold">{item.badge}</span>}
               </button>
@@ -3658,12 +3764,17 @@ export default function App() {
       </aside>
 
       {/* MAIN CONTENT AREA */}
-      <div className="flex-1 flex flex-col h-screen overflow-hidden">
-        <main className="flex-1 p-6 md:p-8 overflow-y-auto w-full transition-all duration-300 ease-in-out flex flex-col">
+      <div className="flex-1 flex flex-col min-h-0 md:h-screen overflow-hidden">
+        <main className="flex-1 min-h-0 p-4 md:p-6 lg:p-8 overflow-y-auto w-full transition-all duration-300 ease-in-out flex flex-col">
           <header className={`flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-6 mb-6 border-b ${theme === 'dark' ? 'border-[#262626]' : 'border-[#E5E5E5]'}`}>
-            <div>
-              <p className="text-[11px] uppercase tracking-[0.18em] text-gray-500 font-semibold">{role === ROLES.LANDLORD ? 'Landlord workspace' : 'Operations workspace'}</p>
-              <h2 className={`text-2xl font-semibold mt-1 ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{navItems.find(item => item.id === activeTab)?.label || 'Dashboard'}</h2>
+            <div className="flex items-center gap-3">
+              <button type="button" onClick={() => setSidebarOpen(!sidebarOpen)} aria-label={sidebarOpen ? 'Close navigation menu' : 'Open navigation menu'} aria-controls="main-navigation-sidebar" aria-expanded={sidebarOpen} className={`hidden md:inline-flex lg:hidden shrink-0 p-2 rounded-lg transition ${theme === 'dark' ? 'hover:bg-white/5' : 'hover:bg-black/5'}`}>
+                {sidebarOpen ? <X size={22} /> : <Menu size={22} />}
+              </button>
+              <div>
+                <p className="text-[11px] uppercase tracking-[0.18em] text-gray-500 font-semibold">{role === ROLES.LANDLORD ? 'Landlord workspace' : 'Operations workspace'}</p>
+                <h2 className={`text-2xl font-semibold mt-1 ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{navItems.find(item => item.id === activeTab)?.label || 'Dashboard'}</h2>
+              </div>
             </div>
             <div className="flex items-center gap-2 w-full lg:w-auto">
               <label className={`relative flex-1 lg:w-80 ${theme === 'dark' ? 'text-slate-400' : 'text-gray-500'}`}>
@@ -3949,18 +4060,36 @@ export default function App() {
                   ) : (
                     <div className="space-y-3">
                       {cyclePayments.filter(p => p.status === 'PENDING').map(p => (
-                        <form key={p.id} onSubmit={event => { event.preventDefault(); handleConfirmPayment(p, new FormData(event.currentTarget).get('messageCode')); }} className={`flex flex-col sm:flex-row sm:items-center justify-between p-4 rounded-xl border gap-4 transition-all hover:shadow-md ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#FDFBF7] border-[#E8DFCE]'}`}>
+                        <form key={p.id} onSubmit={event => { event.preventDefault(); handleConfirmPayment(p, new FormData(event.currentTarget)); }} className={`grid gap-3 p-4 rounded-xl border transition-all hover:shadow-md ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#FDFBF7] border-[#E8DFCE]'}`}>
                           <div>
                             <p className={`font-bold text-lg ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{p.tenantName}</p>
-                            <p className="text-xs text-gray-500 font-semibold">{p.type === 'COMBINED' ? 'Rent & Water Combined' : p.type} via {p.method}</p>
+                            <p className="text-xs text-gray-500 font-semibold">Manager submitted {formatKes(p.amount)} · {p.type === 'COMBINED' ? 'Rent & water' : p.type} via {p.method}</p>
                           </div>
-                          <div className="flex flex-col sm:flex-row sm:items-center justify-between sm:justify-end gap-3">
-                            <span className={`font-black text-xl ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{formatKes(p.amount)}</span>
-                            <input required name="messageCode" defaultValue={p.messageCode || ''} aria-label={`Reference code for ${p.tenantName}`} type="text" placeholder="Transaction reference" className={`w-full sm:w-48 border rounded-lg px-3 py-2 text-xs font-mono uppercase outline-none focus:ring-2 focus:ring-gray-500 ${theme === 'dark' ? 'bg-slate-900 border-slate-700 text-white' : 'bg-white border-[#DCD4C6] text-gray-900'}`} />
-                            <button type="submit" disabled={isProcessing || isHistoricalCycleView} className="bg-gray-800 hover:bg-gray-900 text-white px-5 py-2.5 rounded-xl text-sm font-bold transition-all disabled:bg-gray-400 flex items-center gap-2">
-                              {isProcessing ? 'Processing...' : 'Confirm'}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
+                            <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500">Amount received (KES)
+                              <input required name="amount" type="number" min="0.01" step="0.01" defaultValue={p.amount} className={`mt-1 w-full border rounded-lg px-3 py-2 text-sm font-semibold ${theme === 'dark' ? 'bg-slate-900 border-slate-700 text-white' : 'bg-white border-[#DCD4C6] text-gray-900'}`} />
+                            </label>
+                            <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500">Payment covers
+                              <select name="type" defaultValue={p.type} className={`mt-1 w-full border rounded-lg px-3 py-2 text-sm font-semibold ${theme === 'dark' ? 'bg-slate-900 border-slate-700 text-white' : 'bg-white border-[#DCD4C6] text-gray-900'}`}>
+                                <option value="RENT">Rent</option><option value="WATER">Water</option><option value="COMBINED">Rent &amp; water</option>
+                              </select>
+                            </label>
+                            <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500">Payment date
+                              <input required name="paymentDate" type="date" defaultValue={String(p.date || '').slice(0, 10)} className={`mt-1 w-full border rounded-lg px-3 py-2 text-sm font-semibold ${theme === 'dark' ? 'bg-slate-900 border-slate-700 text-white' : 'bg-white border-[#DCD4C6] text-gray-900'}`} />
+                            </label>
+                            <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500">Method
+                              <select name="method" defaultValue={paymentMethods.includes(p.method) ? p.method : paymentMethods[0]} className={`mt-1 w-full border rounded-lg px-3 py-2 text-sm font-semibold ${theme === 'dark' ? 'bg-slate-900 border-slate-700 text-white' : 'bg-white border-[#DCD4C6] text-gray-900'}`}>
+                                {paymentMethods.map(methodOption => <option key={methodOption}>{methodOption}</option>)}
+                              </select>
+                            </label>
+                          </div>
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input required name="messageCode" defaultValue={p.messageCode || ''} aria-label={`Reference code for ${p.tenantName}`} type="text" placeholder="Transaction reference required" className={`min-w-0 flex-1 border rounded-lg px-3 py-2 text-xs font-mono uppercase outline-none focus:ring-2 focus:ring-gray-500 ${theme === 'dark' ? 'bg-slate-900 border-slate-700 text-white' : 'bg-white border-[#DCD4C6] text-gray-900'}`} />
+                            <button type="submit" disabled={isProcessing || isHistoricalCycleView} className="bg-gray-800 hover:bg-gray-900 text-white px-5 py-2.5 rounded-xl text-sm font-bold transition-all disabled:bg-gray-400 flex items-center justify-center gap-2">
+                              {isProcessing ? 'Processing...' : 'Save edits & confirm'}
                             </button>
                           </div>
+                          {paymentApprovalErrors[p.id] && <p role="alert" aria-live="assertive" className="rounded-lg border border-rose-300 bg-rose-50 p-2 text-xs font-medium text-rose-700 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">{paymentApprovalErrors[p.id]}</p>}
                         </form>
                       ))}
                     </div>
@@ -3981,9 +4110,9 @@ export default function App() {
                   <p className="text-xs uppercase tracking-wider text-gray-500 font-semibold">Today’s operating brief</p>
                   <h3 className={`text-xl font-semibold mt-1 ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>Keep collections and maintenance moving.</h3>
                   <div className="flex flex-wrap gap-2 mt-4">
-                    <button onClick={() => setActiveTab('billing')} className="bg-gray-800 text-white px-3 py-2 rounded-lg text-sm font-semibold flex items-center gap-2"><Wallet size={15}/> Record payment</button>
-                    <button onClick={() => { setActiveTab('repairs'); setIsRepairModalOpen(true); }} className={`px-3 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 ${theme === 'dark' ? 'border-[#303030] text-white hover:bg-[#171717]' : 'border-[#E5E5E5] text-gray-800 hover:bg-gray-50'}`}><Wrench size={15}/> Report maintenance</button>
-                    <button onClick={() => setActiveTab('tenants')} className={`px-3 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 ${theme === 'dark' ? 'border-[#303030] text-white hover:bg-[#171717]' : 'border-[#E5E5E5] text-gray-800 hover:bg-gray-50'}`}><Users size={15}/> View tenants</button>
+                    <button onClick={() => navigateTo('billing')} className="bg-gray-800 text-white px-3 py-2 rounded-lg text-sm font-semibold flex items-center gap-2"><Wallet size={15}/> Record payment</button>
+                    <button onClick={() => { navigateTo('repairs'); setIsRepairModalOpen(true); }} className={`px-3 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 ${theme === 'dark' ? 'border-[#303030] text-white hover:bg-[#171717]' : 'border-[#E5E5E5] text-gray-800 hover:bg-gray-50'}`}><Wrench size={15}/> Report maintenance</button>
+                    <button onClick={() => navigateTo('tenants')} className={`px-3 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 ${theme === 'dark' ? 'border-[#303030] text-white hover:bg-[#171717]' : 'border-[#E5E5E5] text-gray-800 hover:bg-gray-50'}`}><Users size={15}/> View tenants</button>
                   </div>
                 </div>
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -3995,7 +4124,7 @@ export default function App() {
                   ].map(([label, value, Icon]) => <div key={label} className={`p-4 border rounded-lg ${theme === 'dark' ? 'bg-[#0A0A0A] border-[#262626]' : 'bg-white border-[#E5E5E5]'}`}><Icon size={16} className="text-amber-600 mb-3"/><p className="text-xs text-gray-500">{label}</p><p className={`text-2xl font-semibold mt-1 ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{value}</p></div>)}
                 </div>
                 <div className={`border rounded-lg overflow-hidden ${theme === 'dark' ? 'bg-[#0A0A0A] border-[#262626]' : 'bg-white border-[#E5E5E5]'}`}>
-                  <div className="p-4 border-b border-inherit flex items-center justify-between"><h3 className="font-semibold">Recent activity</h3><button onClick={() => setActiveTab('activity')} className="text-xs text-amber-700 dark:text-amber-400 font-semibold">View all</button></div>
+                  <div className="p-4 border-b border-inherit flex items-center justify-between"><h3 className="font-semibold">Recent activity</h3><button onClick={() => navigateTo('activity')} className="text-xs text-amber-700 dark:text-amber-400 font-semibold">View all</button></div>
                   <div className="divide-y divide-inherit">{activityLogs.slice(0, 5).length === 0 ? <p className="p-5 text-sm text-gray-500">No activity has been recorded yet.</p> : activityLogs.slice(0, 5).map(log => <div key={log.id} className="p-4 flex items-center justify-between gap-4 text-sm"><span className="font-medium">{String(log.action || 'Activity').replaceAll('_', ' ')}</span><time className="text-xs text-gray-500">{log.timestamp ? new Date(log.timestamp).toLocaleString('en-KE', { timeZone: DEFAULT_TIMEZONE }) : '—'}</time></div>)}</div>
                 </div>
               </div>
@@ -4151,7 +4280,7 @@ export default function App() {
                               setTenantSearch('');
                               setTenantStatusFilter('ALL');
                               setSelectedDashboardCycleId('ACTIVE');
-                              setActiveTab('billing');
+                              navigateTo('billing');
                               window.setTimeout(() => document.getElementById(`billing-tenant-${tenant.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 120);
                             }} className={`text-left font-bold underline decoration-transparent underline-offset-4 transition hover:decoration-current ${theme === 'dark' ? 'text-white hover:text-slate-200' : 'text-gray-900 hover:text-gray-700'}`}>{tenant.name}</button></td>
                             <td className={`p-4 font-semibold ${theme === 'dark' ? 'text-slate-300' : 'text-gray-600'}`}>{house?.name || 'Unknown'}</td>
@@ -4176,7 +4305,7 @@ export default function App() {
               <div className="space-y-8 animate-in fade-in duration-500">
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
                   <div className="flex items-start gap-3">
-                    <button type="button" onClick={() => setActiveTab('dashboard')} aria-label="Back to dashboard" className={`mt-0.5 inline-flex shrink-0 items-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition-colors ${theme === 'dark' ? 'border-[#505050] text-slate-200 hover:bg-[#292929]' : 'border-[#d8d2c8] text-[#34483b] hover:bg-white'}`}>
+                    <button type="button" onClick={() => navigateTo('dashboard')} aria-label="Back to dashboard" className={`mt-0.5 inline-flex shrink-0 items-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition-colors ${theme === 'dark' ? 'border-[#505050] text-slate-200 hover:bg-[#292929]' : 'border-[#d8d2c8] text-[#34483b] hover:bg-white'}`}>
                       <ArrowLeft size={16} aria-hidden="true" /> Back
                     </button>
                     <div>
@@ -4327,11 +4456,11 @@ export default function App() {
                             )}
 
                             {pendingPayments.map(pendingPayment => (
-                              <form key={pendingPayment.id} onSubmit={event => { event.preventDefault(); handleConfirmPayment(pendingPayment, new FormData(event.currentTarget).get('messageCode')); }} className="mb-4 bg-amber-500/10 border border-amber-500/20 p-3.5 rounded-xl shadow-sm">
+                              <form key={pendingPayment.id} onSubmit={event => { event.preventDefault(); handleConfirmPayment(pendingPayment, new FormData(event.currentTarget)); }} className="mb-4 bg-amber-500/10 border border-amber-500/20 p-3.5 rounded-xl shadow-sm">
                                 <h5 className={`text-xs font-black flex items-center gap-1.5 mb-1.5 uppercase tracking-wider ${theme === 'dark' ? 'text-amber-500' : 'text-amber-600'}`}><Clock size={14}/> Pending Approval</h5>
                                 <div className={`text-[11px] space-y-1 font-semibold flex justify-between ${theme === 'dark' ? 'text-slate-400' : 'text-gray-600'}`}>
                                   <div>
-                                    <p>Amount: <span className={`font-black text-xs ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{formatKes(pendingPayment.amount)}</span></p>
+                                    <p>Manager entered: <span className={`font-black text-xs ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>{formatKes(pendingPayment.amount)}</span></p>
                                     <p>Type: {pendingPayment.type === 'COMBINED' ? 'Rent & Water' : pendingPayment.type}</p>
                                   </div>
                                   <div className="text-right">
@@ -4341,8 +4470,27 @@ export default function App() {
                                 </div>
                                 {canApproveRent && (
                                   <>
+                                    <div className="mt-3 grid grid-cols-2 gap-2">
+                                      <label className={`text-[10px] font-bold uppercase tracking-wider ${theme === 'dark' ? 'text-amber-300' : 'text-amber-800'}`}>Amount received (KES)
+                                        <input required name="amount" type="number" min="0.01" step="0.01" defaultValue={pendingPayment.amount} className={`mt-1 w-full rounded-lg border px-2.5 py-2 text-xs font-semibold ${theme === 'dark' ? 'bg-slate-950 border-slate-700 text-white' : 'bg-white border-amber-200 text-gray-900'}`} />
+                                      </label>
+                                      <label className={`text-[10px] font-bold uppercase tracking-wider ${theme === 'dark' ? 'text-amber-300' : 'text-amber-800'}`}>Payment covers
+                                        <select name="type" defaultValue={pendingPayment.type} className={`mt-1 w-full rounded-lg border px-2.5 py-2 text-xs font-semibold ${theme === 'dark' ? 'bg-slate-950 border-slate-700 text-white' : 'bg-white border-amber-200 text-gray-900'}`}>
+                                          <option value="RENT">Rent</option><option value="WATER">Water</option><option value="COMBINED">Rent &amp; water</option>
+                                        </select>
+                                      </label>
+                                      <label className={`text-[10px] font-bold uppercase tracking-wider ${theme === 'dark' ? 'text-amber-300' : 'text-amber-800'}`}>Payment date
+                                        <input required name="paymentDate" type="date" defaultValue={String(pendingPayment.date || '').slice(0, 10)} className={`mt-1 w-full rounded-lg border px-2.5 py-2 text-xs font-semibold ${theme === 'dark' ? 'bg-slate-950 border-slate-700 text-white' : 'bg-white border-amber-200 text-gray-900'}`} />
+                                      </label>
+                                      <label className={`text-[10px] font-bold uppercase tracking-wider ${theme === 'dark' ? 'text-amber-300' : 'text-amber-800'}`}>Method
+                                        <select name="method" defaultValue={paymentMethods.includes(pendingPayment.method) ? pendingPayment.method : paymentMethods[0]} className={`mt-1 w-full rounded-lg border px-2.5 py-2 text-xs font-semibold ${theme === 'dark' ? 'bg-slate-950 border-slate-700 text-white' : 'bg-white border-amber-200 text-gray-900'}`}>
+                                          {paymentMethods.map(methodOption => <option key={methodOption}>{methodOption}</option>)}
+                                        </select>
+                                      </label>
+                                    </div>
                                     <label className={`block mt-3 mb-1 text-[10px] font-bold uppercase tracking-wider ${theme === 'dark' ? 'text-amber-300' : 'text-amber-800'}`} htmlFor={`pending-reference-${pendingPayment.id}`}>Transaction reference required to confirm</label>
                                     <input id={`pending-reference-${pendingPayment.id}`} required name="messageCode" defaultValue={pendingPayment.messageCode || ''} type="text" placeholder="Enter reference code" className={`w-full border rounded-lg px-3 py-2 text-xs font-mono uppercase outline-none focus:ring-2 focus:ring-amber-500 ${theme === 'dark' ? 'bg-slate-950 border-slate-700 text-white' : 'bg-white border-amber-200 text-gray-900'}`} />
+                                    {paymentApprovalErrors[pendingPayment.id] && <p role="alert" aria-live="assertive" className="mt-2 rounded-lg border border-rose-300 bg-rose-50 p-2 text-xs font-medium text-rose-700 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">{paymentApprovalErrors[pendingPayment.id]}</p>}
                                     <button type="submit" disabled={isProcessing || !activeCycle || pendingPayment.cycleId !== activeCycle.id} className="w-full mt-3 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs py-2 rounded-lg transition-all disabled:opacity-50 shadow-sm">
                                       {isProcessing ? 'Processing...' : 'Confirm & Update Balances'}
                                     </button>
@@ -4355,8 +4503,8 @@ export default function App() {
                           <div className={`flex flex-col gap-2.5 mt-4 pt-3 border-t ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>
                             <div className="flex gap-2.5">
                               <button onClick={() => { setModalError(''); setSelectedTenant(tenant); setSelectedPaymentCycleId(activeCycle?.id || ''); setIsPaymentModalOpen(true); }} disabled={!activeCycle || !cycleTenant || isProcessing || !canRecordRent} className="flex-1 bg-gray-800 hover:bg-gray-900 text-white text-xs font-bold py-2.5 rounded-xl transition-all shadow-sm text-center disabled:cursor-not-allowed disabled:opacity-40">Log Payment</button>
-                              {hasPermission(role, PERMISSIONS.RECORD_RENT) && (
-                                <button onClick={() => { setModalError(''); setSelectedTenant(tenant); setIsBillingModalOpen(true); }} disabled={!activeCycle || !cycleTenant || isProcessing} className={`flex-1 text-xs font-bold py-2.5 rounded-xl transition-all shadow-sm text-center border disabled:cursor-not-allowed disabled:opacity-40 ${theme === 'dark' ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700' : 'bg-white hover:bg-gray-50 text-gray-800 border-gray-200'}`}>Set Water Share</button>
+                              {canRecordRent && canRecordWater && (
+                                <button onClick={() => { setModalError(''); setSelectedTenant(tenant); setIsBillingModalOpen(true); }} disabled={!activeCycle || isProcessing} className={`flex-1 text-xs font-bold py-2.5 rounded-xl transition-all shadow-sm text-center border disabled:cursor-not-allowed disabled:opacity-40 ${theme === 'dark' ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700' : 'bg-white hover:bg-gray-50 text-gray-800 border-gray-200'}`}>Enter Monthly Bill</button>
                               )}
                             </div>
                             {canApproveRent && (
@@ -5003,19 +5151,25 @@ export default function App() {
 
       {isBillingModalOpen && selectedTenant && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-60 backdrop-blur-sm transition-opacity" onClick={() => closeAnyModal(setIsBillingModalOpen)}>
-          <div className={`rounded-3xl w-full max-w-sm p-7 shadow-2xl animate-in fade-in zoom-in-95 duration-200 ${theme === 'dark' ? 'bg-slate-900 border border-slate-800 text-white' : 'bg-[#FDFBF7] border border-[#E8DFCE] text-gray-900'}`} onClick={e => e.stopPropagation()}>
+          <div role="dialog" aria-modal="true" aria-labelledby="monthly-bill-title" className={`max-h-[calc(100vh-2rem)] overflow-y-auto rounded-3xl w-full max-w-sm p-7 shadow-2xl animate-in fade-in zoom-in-95 duration-200 ${theme === 'dark' ? 'bg-slate-900 border border-slate-800 text-white' : 'bg-[#FDFBF7] border border-[#E8DFCE] text-gray-900'}`} onClick={e => e.stopPropagation()}>
             <div className="flex justify-between items-center mb-4">
-              <h3 className="text-xl font-bold">Add Monthly Charges</h3>
-              <button onClick={() => closeAnyModal(setIsBillingModalOpen)} className={`p-2 rounded-full ${theme === 'dark' ? 'hover:bg-white/5 text-gray-400 hover:text-white' : 'hover:bg-black/5 text-gray-500 hover:text-gray-900'}`}><X/></button>
+              <h3 id="monthly-bill-title" className="text-xl font-bold">Enter Monthly Bill</h3>
+              <button type="button" aria-label="Close bill entry" onClick={() => closeAnyModal(setIsBillingModalOpen)} className={`p-2 rounded-full ${theme === 'dark' ? 'hover:bg-white/5 text-gray-400 hover:text-white' : 'hover:bg-black/5 text-gray-500 hover:text-gray-900'}`}><X/></button>
             </div>
-            <p className="text-xs text-gray-500 font-medium mb-6">Set this tenant’s water share for {activeWaterPeriod?.label || 'the month before this billing cycle'} in the {activeCycle?.month || 'open'} billing cycle. Rent is for the billing cycle month and comes from the property unit.</p>
-            <form onSubmit={handleUpdateBills} className="space-y-5">
+            <p className="text-xs text-gray-500 font-medium mb-6">Enter rent for {activeCycle?.month || 'the open billing cycle'} and water for {activeWaterPeriod?.label || 'the month before this billing cycle'}. These charges update this tenant’s open monthly bill.</p>
+            <form key={selectedTenant.id} onSubmit={handleUpdateBills} className="space-y-5">
+              {modalError && <div role="alert" aria-live="assertive" className={`flex items-start gap-2 rounded-xl border p-3 text-sm font-medium ${theme === 'dark' ? 'border-rose-800 bg-rose-950/50 text-rose-200' : 'border-rose-200 bg-rose-50 text-rose-700'}`}><AlertCircle size={18} className="mt-0.5 shrink-0"/><p>{modalError}</p></div>}
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Tenant’s Water Share · {activeWaterPeriod?.label || 'prior month'} (KES)</label>
-                <input required name="waterShare" type="number" min="0" step="0.01" defaultValue={selectedTenantCycle?.expectedWater || 0} className={`w-full border rounded-xl p-3 outline-none focus:ring-2 focus:ring-gray-800 dark:focus:ring-gray-500 font-bold transition-all ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
+                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Rent · {activeCycle?.month || 'current month'} (KES)</label>
+                <input required name="rentShare" type="number" min={selectedTenantCycle?.paidRent || 0} step="0.01" defaultValue={selectedTenantCycle?.expectedRent ?? selectedTenant.expectedRent ?? houses.find(house => house.id === selectedTenant.houseId)?.rent ?? 0} className={`w-full border rounded-xl p-3 outline-none focus:ring-2 focus:ring-gray-800 dark:focus:ring-gray-500 font-bold transition-all ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Water · {activeWaterPeriod?.label || 'prior month'} (KES)</label>
+                <input required name="waterShare" type="number" min={selectedTenantCycle?.paidWater || 0} step="0.01" defaultValue={selectedTenantCycle?.expectedWater ?? 0} className={`w-full border rounded-xl p-3 outline-none focus:ring-2 focus:ring-gray-800 dark:focus:ring-gray-500 font-bold transition-all ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
+                <p className="mt-1.5 text-xs text-gray-500">A bill cannot be reduced below payments already recorded.</p>
               </div>
               <button type="submit" disabled={isProcessing} className="w-full bg-gray-800 hover:bg-gray-900 text-white font-bold py-3.5 rounded-xl mt-6 disabled:opacity-50 transition-all shadow-md hover:shadow-lg">
-                {isProcessing ? 'Updating Ledger...' : 'Save Water Share'}
+                {isProcessing ? 'Saving Bill...' : 'Save Monthly Bill'}
               </button>
             </form>
           </div>
