@@ -9,9 +9,10 @@ function recordTimestamp(record) {
   return Number.isFinite(timestamp) ? timestamp : 0;
 }
 
-/** Historical backfill records count toward arrears only after a landlord enters their charges. */
+/** Historical bill rows count toward arrears only after their charges are entered. */
 export function isUnenteredBackfillBill(record = {}) {
-  return String(record?.cycleId || '').startsWith('backfill-') && record?.chargesManuallyEntered !== true;
+  return record?.isMissingHistoricalCycleEntry === true ||
+    (String(record?.cycleId || '').startsWith('backfill-') && record?.chargesManuallyEntered !== true);
 }
 
 /** Keep one bill record per tenant and cycle so legacy duplicate documents cannot inflate totals. */

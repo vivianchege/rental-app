@@ -46,15 +46,15 @@ service cloud.firestore {
     }
 
     function isLandlord() {
-      return signedIn() && roleSourcesAgree('LANDLORD') && (
-        request.auth.token.role == 'LANDLORD' ||
-        isLegacyLandlord() ||
-        (hasProfile() && profile().role == 'LANDLORD')
-      );
+      return signedIn() && (isLegacyLandlord() ||
+        (roleSourcesAgree('LANDLORD') && (
+          request.auth.token.role == 'LANDLORD' ||
+          (hasProfile() && profile().role == 'LANDLORD')
+        )));
     }
 
     function isManager() {
-      return signedIn() &&
+      return signedIn() && !isLegacyLandlord() &&
         roleSourcesAgree('MANAGER') &&
         (!hasProfile() || !('disabled' in profile()) || profile().disabled != true) && (
         request.auth.token.role == 'MANAGER' ||
@@ -105,14 +105,14 @@ service cloud.firestore {
       let tenantPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/tenants/$(paymentData.tenantId);
       return exists(billingCyclePath) &&
         get(billingCyclePath).data.status == 'OPEN' &&
-        sameWorkspace(get(billingCyclePath).data) &&
+        (sameWorkspace(get(billingCyclePath).data) || (isLegacyManager() && legacyRecord(get(billingCyclePath).data))) &&
         exists(tenantPath) &&
-        sameWorkspace(get(tenantPath).data) &&
+        (sameWorkspace(get(tenantPath).data) || (isLegacyManager() && legacyRecord(get(tenantPath).data))) &&
         exists(tenantCyclePath) &&
         get(tenantCyclePath).data.tenantId == paymentData.tenantId &&
         get(tenantCyclePath).data.cycleId == paymentData.cycleId &&
         tenantBillChargesEnteredForPayment(paymentData, get(tenantCyclePath).data) &&
-        sameWorkspace(get(tenantCyclePath).data);
+        (sameWorkspace(get(tenantCyclePath).data) || (isLegacyManager() && legacyRecord(get(tenantCyclePath).data)));
     }
 
     function tenantBillChargesEnteredForPayment(paymentData, tenantCycleData) {
@@ -120,21 +120,32 @@ service cloud.firestore {
         (('chargesManuallyEntered' in tenantCycleData) && tenantCycleData.chargesManuallyEntered == true);
     }
 
-    function paymentCycleAllowsLandlord(appId, paymentData) {
+    function paymentCycleAllowsLandlord(appId, paymentData, paymentId) {
       let tenantCycleId = paymentData.tenantId + '_' + paymentData.cycleId;
       let billingCyclePath = /databases/$(database)/documents/artifacts/$(appId)/public/data/billingCycles/$(paymentData.cycleId);
       let tenantCyclePath = /databases/$(database)/documents/artifacts/$(appId)/public/data/tenantCycles/$(tenantCycleId);
       let tenantPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/tenants/$(paymentData.tenantId);
       return isLandlord() && paymentData.loggedBy == 'LANDLORD' &&
+        paymentData.status == 'CONFIRMED' &&
         existsAfter(billingCyclePath) &&
         getAfter(billingCyclePath).data.status in ['OPEN', 'CLOSED'] &&
-        sameWorkspace(getAfter(billingCyclePath).data) &&
-        exists(tenantPath) && sameWorkspace(get(tenantPath).data) &&
-        existsAfter(tenantCyclePath) &&
+        (sameWorkspace(getAfter(billingCyclePath).data) || (isLegacyLandlord() && legacyRecord(getAfter(billingCyclePath).data))) &&
+        exists(tenantPath) &&
+        (sameWorkspace(get(tenantPath).data) || (isLegacyLandlord() && legacyRecord(get(tenantPath).data))) &&
+        exists(tenantCyclePath) && existsAfter(tenantCyclePath) &&
         getAfter(tenantCyclePath).data.tenantId == paymentData.tenantId &&
         getAfter(tenantCyclePath).data.cycleId == paymentData.cycleId &&
         tenantBillChargesEnteredForPayment(paymentData, getAfter(tenantCyclePath).data) &&
-        sameWorkspace(getAfter(tenantCyclePath).data);
+        (sameWorkspace(getAfter(tenantCyclePath).data) || (isLegacyLandlord() && legacyRecord(getAfter(tenantCyclePath).data))) &&
+        paymentData.appliedRent is number && paymentData.appliedWater is number &&
+        getAfter(tenantCyclePath).data.lastPaymentId == paymentId &&
+        getAfter(tenantCyclePath).data.expectedRent == get(tenantCyclePath).data.expectedRent &&
+        getAfter(tenantCyclePath).data.expectedWater == get(tenantCyclePath).data.expectedWater &&
+        getAfter(tenantCyclePath).data.paidRent == get(tenantCyclePath).data.paidRent + paymentData.appliedRent &&
+        getAfter(tenantCyclePath).data.paidWater == get(tenantCyclePath).data.paidWater + paymentData.appliedWater &&
+        (getAfter(billingCyclePath).data.status == 'OPEN'
+          ? tenantCycleStatusMatchesBalances(getAfter(tenantCyclePath).data)
+          : closedTenantCycleStatusMatchesBalances(getAfter(tenantCyclePath).data));
     }
 
     function isValidPayment(data) {
@@ -198,7 +209,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'tenantId', 'cycleId', 'tenantName', 'houseId', 'expectedRent', 'expectedWater',
-          'paidRent', 'paidWater', 'status', 'createdAt', 'workspaceId', 'createdBy', 'updatedBy', 'updatedAt', 'chargesManuallyEntered'
+          'paidRent', 'paidWater', 'status', 'createdAt', 'workspaceId', 'createdBy', 'updatedBy', 'updatedAt', 'chargesManuallyEntered', 'lastPaymentId'
         ]) &&
         data.tenantId is string && data.tenantId.size() > 0 && data.tenantId.size() <= 128 &&
         data.cycleId is string && data.cycleId.size() > 0 && data.cycleId.size() <= 128 &&
@@ -214,6 +225,7 @@ service cloud.firestore {
         data.workspaceId is string && data.workspaceId.size() > 0 && data.workspaceId.size() <= 120 &&
         data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128 &&
         (!('chargesManuallyEntered' in data) || data.chargesManuallyEntered is bool) &&
+        (!('lastPaymentId' in data) || (data.lastPaymentId is string && data.lastPaymentId.size() > 0 && data.lastPaymentId.size() <= 128)) &&
         (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128)) &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 40));
     }
@@ -231,7 +243,9 @@ service cloud.firestore {
       return (!('expectedRent' in data) ||
           (data.expectedRent is number && data.expectedRent >= 0 && data.expectedRent <= 1000000000000)) &&
         (!('depositAmount' in data) ||
-          ('expectedRent' in data && data.depositAmount is number && data.depositAmount == data.expectedRent)) &&
+          (data.depositAmount is number && data.depositAmount >= 0 && data.depositAmount <= 1000000000000)) &&
+        (!('depositArrears' in data) ||
+          (data.depositArrears is number && data.depositArrears >= 0 && data.depositArrears <= 1000000000000)) &&
         (!('expectedWater' in data) ||
           (data.expectedWater is number && data.expectedWater >= 0 && data.expectedWater <= 1000000000000));
     }
@@ -262,7 +276,7 @@ service cloud.firestore {
           'requestedByName', 'requestedAt', 'workspaceId', 'createdBy', 'updatedBy',
           'requestedName', 'requestedPhone', 'requestedContactPref', 'activeCycleId',
           'cycleId', 'currentExpectedRent', 'currentExpectedWater',
-          'requestedExpectedRent', 'requestedExpectedWater'
+          'requestedExpectedRent', 'requestedExpectedWater', 'createHistoricalBill'
         ]) &&
         data.status == 'PENDING' &&
         data.tenantId is string && data.tenantId.size() > 0 && data.tenantId.size() <= 128 &&
@@ -347,6 +361,10 @@ service cloud.firestore {
             (sameWorkspace(get(tenantCyclePath).data) || (isLegacyManager() && legacyRecord(get(tenantCyclePath).data)))));
     }
 
+    function requestCreatesMissingHistoricalBill(data) {
+      return 'createHistoricalBill' in data && data.createHistoricalBill == true;
+    }
+
     function isValidTenantBillUpdateRequestCreate(appId, data) {
       let tenantPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/tenants/$(data.tenantId);
       let housePath = /databases/$(database)/documents/artifacts/$(appId)/public/data/houses/$(data.houseId);
@@ -360,8 +378,9 @@ service cloud.firestore {
           'action', 'status', 'tenantId', 'tenantName', 'phone', 'contactPref', 'houseId',
           'requestedByName', 'requestedAt', 'workspaceId', 'createdBy', 'updatedBy',
           'cycleId', 'currentExpectedRent', 'currentExpectedWater',
-          'requestedExpectedRent', 'requestedExpectedWater'
+          'requestedExpectedRent', 'requestedExpectedWater', 'createHistoricalBill'
         ]) &&
+        (!('createHistoricalBill' in data) || data.createHistoricalBill is bool) &&
         data.cycleId is string && data.cycleId.size() > 0 && data.cycleId.size() <= 128 &&
         data.houseId is string && data.houseId.size() > 0 && data.houseId.size() <= 150 &&
         data.currentExpectedRent is number && data.currentExpectedRent >= 0 && data.currentExpectedRent <= 1000000000000 &&
@@ -381,21 +400,27 @@ service cloud.firestore {
         exists(billingCyclePath) && get(billingCyclePath).data.id == data.cycleId &&
         get(billingCyclePath).data.status == 'CLOSED' &&
         (sameWorkspace(get(billingCyclePath).data) || (isLegacyManager() && legacyRecord(get(billingCyclePath).data))) &&
-        exists(tenantCyclePath) && get(tenantCyclePath).data.tenantId == data.tenantId &&
-        get(tenantCyclePath).data.cycleId == data.cycleId &&
-        get(tenantCyclePath).data.tenantName == data.tenantName &&
-        get(tenantCyclePath).data.houseId == data.houseId &&
-        get(tenantCyclePath).data.expectedRent == data.currentExpectedRent &&
-        get(tenantCyclePath).data.expectedWater == data.currentExpectedWater &&
-        get(tenantCyclePath).data.expectedRent is number && get(tenantCyclePath).data.expectedWater is number &&
-        get(tenantCyclePath).data.paidRent is number && get(tenantCyclePath).data.paidWater is number &&
-        get(tenantCyclePath).data.paidRent >= 0 && get(tenantCyclePath).data.paidRent <= data.currentExpectedRent &&
-        get(tenantCyclePath).data.paidWater >= 0 && get(tenantCyclePath).data.paidWater <= data.currentExpectedWater &&
-        data.requestedExpectedRent >= get(tenantCyclePath).data.paidRent &&
-        data.requestedExpectedWater >= get(tenantCyclePath).data.paidWater &&
-        get(tenantCyclePath).data.status in ['OPEN', 'CLEARED', 'ARREARS'] &&
-        (!('workspaceId' in get(tenantCyclePath).data) || get(tenantCyclePath).data.workspaceId == data.workspaceId) &&
-        (sameWorkspace(get(tenantCyclePath).data) || (isLegacyManager() && legacyRecord(get(tenantCyclePath).data)));
+        ((requestCreatesMissingHistoricalBill(data) &&
+            !exists(tenantCyclePath) &&
+            data.currentExpectedRent == 0 && data.currentExpectedWater == 0 &&
+            data.tenantName == get(tenantPath).data.name &&
+            data.houseId == get(tenantPath).data.houseId) ||
+         (!requestCreatesMissingHistoricalBill(data) &&
+            exists(tenantCyclePath) && get(tenantCyclePath).data.tenantId == data.tenantId &&
+            get(tenantCyclePath).data.cycleId == data.cycleId &&
+            get(tenantCyclePath).data.tenantName == data.tenantName &&
+            get(tenantCyclePath).data.houseId == data.houseId &&
+            get(tenantCyclePath).data.expectedRent == data.currentExpectedRent &&
+            get(tenantCyclePath).data.expectedWater == data.currentExpectedWater &&
+            get(tenantCyclePath).data.expectedRent is number && get(tenantCyclePath).data.expectedWater is number &&
+            get(tenantCyclePath).data.paidRent is number && get(tenantCyclePath).data.paidWater is number &&
+            get(tenantCyclePath).data.paidRent >= 0 && get(tenantCyclePath).data.paidRent <= data.currentExpectedRent &&
+            get(tenantCyclePath).data.paidWater >= 0 && get(tenantCyclePath).data.paidWater <= data.currentExpectedWater &&
+            data.requestedExpectedRent >= get(tenantCyclePath).data.paidRent &&
+            data.requestedExpectedWater >= get(tenantCyclePath).data.paidWater &&
+            get(tenantCyclePath).data.status in ['OPEN', 'CLEARED', 'ARREARS'] &&
+            (!('workspaceId' in get(tenantCyclePath).data) || get(tenantCyclePath).data.workspaceId == data.workspaceId) &&
+            (sameWorkspace(get(tenantCyclePath).data) || (isLegacyManager() && legacyRecord(get(tenantCyclePath).data)))));
     }
 
     function documentIsUnchanged(path) {
@@ -478,11 +503,32 @@ service cloud.firestore {
         (sameWorkspace(get(billingCyclePath).data) || (isLegacyLandlord() && legacyRecord(get(billingCyclePath).data))) &&
         (sameWorkspace(getAfter(billingCyclePath).data) || (isLegacyLandlord() && legacyRecord(getAfter(billingCyclePath).data))) &&
         getAfter(billingCyclePath).data.diff(get(billingCyclePath).data).affectedKeys().hasOnly([]) &&
-        exists(tenantCyclePath) && existsAfter(tenantCyclePath) &&
-        tenantBillUpdateBeforeMatchesRequest(get(tenantCyclePath).data, data) &&
-        tenantBillUpdateAfterMatchesRequest(getAfter(tenantCyclePath).data, get(tenantCyclePath).data, data) &&
-        (sameWorkspace(get(tenantCyclePath).data) || (isLegacyLandlord() && legacyRecord(get(tenantCyclePath).data))) &&
-        (sameWorkspace(getAfter(tenantCyclePath).data) || (isLegacyLandlord() && legacyRecord(getAfter(tenantCyclePath).data)));
+        ((requestCreatesMissingHistoricalBill(data) &&
+            !exists(tenantCyclePath) && existsAfter(tenantCyclePath) &&
+            tenantBillCreateAfterMatchesRequest(appId, getAfter(tenantCyclePath).data, data)) ||
+         (!requestCreatesMissingHistoricalBill(data) &&
+            exists(tenantCyclePath) && existsAfter(tenantCyclePath) &&
+            tenantBillUpdateBeforeMatchesRequest(get(tenantCyclePath).data, data) &&
+            tenantBillUpdateAfterMatchesRequest(getAfter(tenantCyclePath).data, get(tenantCyclePath).data, data) &&
+            (sameWorkspace(get(tenantCyclePath).data) || (isLegacyLandlord() && legacyRecord(get(tenantCyclePath).data))) &&
+            (sameWorkspace(getAfter(tenantCyclePath).data) || (isLegacyLandlord() && legacyRecord(getAfter(tenantCyclePath).data)))));
+    }
+
+    function tenantBillCreateAfterMatchesRequest(appId, afterBill, data) {
+      return isValidTenantCycle(afterBill, data.tenantId + '_' + data.cycleId) &&
+        tenantCycleParentIsClosed(appId, afterBill) &&
+        afterBill.tenantId == data.tenantId && afterBill.cycleId == data.cycleId &&
+        afterBill.tenantName == data.tenantName && afterBill.houseId == data.houseId &&
+        afterBill.expectedRent == data.requestedExpectedRent &&
+        afterBill.expectedWater == data.requestedExpectedWater &&
+        afterBill.paidRent == 0 && afterBill.paidWater == 0 &&
+        afterBill.chargesManuallyEntered == true &&
+        afterBill.createdBy == request.auth.uid && afterBill.updatedBy == request.auth.uid &&
+        afterBill.createdAt is string && afterBill.createdAt.size() > 0 && afterBill.createdAt.size() <= 40 &&
+        afterBill.updatedAt is string && afterBill.updatedAt.size() > 0 && afterBill.updatedAt.size() <= 40 &&
+        afterBill.workspaceId == data.workspaceId &&
+        closedTenantCycleStatusMatchesBalances(afterBill) &&
+        (sameWorkspace(afterBill) || (isLegacyLandlord() && legacyRecord(afterBill)));
     }
 
     function tenantBillUpdateBeforeMatchesRequest(bill, data) {
@@ -605,16 +651,19 @@ service cloud.firestore {
 
     function tenantPricingUpdateIsValid(appId) {
       let data = request.resource.data;
-      let rentOrHouseChanged = data.diff(resource.data).affectedKeys().hasAny([
-        'expectedRent', 'depositAmount', 'houseId'
+      let pricingChanged = data.diff(resource.data).affectedKeys().hasAny([
+        'expectedRent', 'depositAmount', 'depositArrears', 'houseId'
       ]);
-      // Balance-only updates (payments and reset) preserve legacy lease fields
-      // as-is. Validate the unit/rent/deposit invariant only when those fields
-      // are actually changed.
-      return !rentOrHouseChanged ||
+      let rentOrHouseChanged = data.diff(resource.data).affectedKeys().hasAny([
+        'expectedRent', 'houseId'
+      ]);
+      // Deposit values are maintained independently from the unit rent.
+      // Validate the unit/rent match only when the rent or house itself changes.
+      return !pricingChanged ||
         (isValidTenantPricing(data) &&
-          data.keys().hasAll(['houseId', 'expectedRent', 'depositAmount']) &&
-          tenantRentMatchesUnit(appId, data));
+          (!rentOrHouseChanged ||
+            (data.keys().hasAll(['houseId', 'expectedRent', 'depositAmount']) &&
+              tenantRentMatchesUnit(appId, data))));
     }
 
     function isCycleCollection(collectionName) {
@@ -634,7 +683,8 @@ service cloud.firestore {
       return isLandlord() && isValidTenantCycle(data, recordId) &&
         existsAfter(billingCyclePath) &&
         getAfter(billingCyclePath).data.status == 'CLOSED' &&
-        sameWorkspace(getAfter(billingCyclePath).data);
+        (sameWorkspace(getAfter(billingCyclePath).data) ||
+          (isLegacyLandlord() && legacyRecord(getAfter(billingCyclePath).data)));
     }
 
     function tenantCycleParentIsOpen(appId, data) {
@@ -658,6 +708,34 @@ service cloud.firestore {
          ((rentDue > 0 || waterDue > 0) && data.status == 'ARREARS'));
     }
 
+    function tenantCyclePaymentUpdateIsValid(appId, recordId, parentIsClosed) {
+      let before = resource.data;
+      let data = request.resource.data;
+      let paymentPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/payments/$(data.lastPaymentId);
+      return isLandlord() && isValidTenantCycle(data, recordId) &&
+        data.tenantId == before.tenantId && data.cycleId == before.cycleId &&
+        data.tenantName == before.tenantName && data.houseId == before.houseId &&
+        data.expectedRent == before.expectedRent && data.expectedWater == before.expectedWater &&
+        data.paidRent >= before.paidRent && data.paidWater >= before.paidWater &&
+        data.paidRent <= data.expectedRent && data.paidWater <= data.expectedWater &&
+        data.diff(before).affectedKeys().hasOnly(['paidRent', 'paidWater', 'status', 'updatedBy', 'lastPaymentId']) &&
+        data.lastPaymentId is string && data.lastPaymentId.size() > 0 && data.lastPaymentId.size() <= 128 &&
+        data.lastPaymentId != (('lastPaymentId' in before) ? before.lastPaymentId : '') &&
+        data.updatedBy == request.auth.uid &&
+        existsAfter(paymentPath) &&
+        getAfter(paymentPath).data.status == 'CONFIRMED' &&
+        getAfter(paymentPath).data.tenantId == before.tenantId &&
+        getAfter(paymentPath).data.cycleId == before.cycleId &&
+        getAfter(paymentPath).data.appliedRent == data.paidRent - before.paidRent &&
+        getAfter(paymentPath).data.appliedWater == data.paidWater - before.paidWater &&
+        (getAfter(paymentPath).data.createdBy == request.auth.uid ||
+          getAfter(paymentPath).data.updatedBy == request.auth.uid) &&
+        (sameWorkspace(getAfter(paymentPath).data) || (isLegacyLandlord() && legacyRecord(getAfter(paymentPath).data))) &&
+        (parentIsClosed
+          ? closedTenantCycleStatusMatchesBalances(data)
+          : tenantCycleStatusMatchesBalances(data));
+    }
+
     function landlordClosedTenantCycleUpdateIsValid(appId, recordId) {
       let before = resource.data;
       let data = request.resource.data;
@@ -676,11 +754,12 @@ service cloud.firestore {
         data.status in ['CLEARED', 'ARREARS'] &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 40)) &&
         tenantCycleParentIsClosed(appId, data) &&
-        data.diff(resource.data).affectedKeys().hasOnly([
-          'expectedRent', 'expectedWater', 'status', 'updatedBy', 'updatedAt', 'chargesManuallyEntered'
-        ]) &&
-        (!('chargesManuallyEntered' in data) || data.chargesManuallyEntered == true) &&
-        closedTenantCycleStatusMatchesBalances(data);
+        (data.diff(resource.data).affectedKeys().hasOnly([
+            'expectedRent', 'expectedWater', 'status', 'updatedBy', 'updatedAt', 'workspaceId', 'chargesManuallyEntered'
+          ]) &&
+          (!('chargesManuallyEntered' in data) || data.chargesManuallyEntered == true) &&
+          closedTenantCycleStatusMatchesBalances(data) ||
+         tenantCyclePaymentUpdateIsValid(appId, recordId, true));
     }
 
     function tenantCycleResetIsValid(appId, recordId) {
@@ -755,7 +834,7 @@ service cloud.firestore {
 
     function isValidCollectionCreate(collectionName, appId, data, recordId) {
       return (collectionName == 'payments' && isValidPayment(data) &&
-          !('updatedBy' in data) && paymentCycleAllowsLandlord(appId, data)) ||
+          !('updatedBy' in data) && paymentCycleAllowsLandlord(appId, data, recordId)) ||
         (collectionName == 'garbageLogs' && isValidGarbageLog(data)) ||
         (collectionName == 'billingCycles' && isValidBillingCycle(data, recordId)) ||
         (collectionName == 'tenantCycles' &&
@@ -776,9 +855,12 @@ service cloud.firestore {
           isValidTenantCycle(request.resource.data, recordId) &&
           tenantCycleParentIsOpen(appId, request.resource.data) &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'tenantName', 'houseId', 'expectedRent', 'expectedWater', 'paidRent',
-            'paidWater', 'status', 'updatedBy', 'updatedAt', 'workspaceId'
+            'tenantName', 'houseId', 'expectedRent', 'expectedWater',
+            'status', 'updatedBy', 'updatedAt', 'workspaceId'
           ])) ||
+        (collectionName == 'tenantCycles' &&
+          tenantCycleParentIsOpen(appId, request.resource.data) &&
+          tenantCyclePaymentUpdateIsValid(appId, recordId, false)) ||
         (collectionName == 'tenantCycles' && landlordClosedTenantCycleUpdateIsValid(appId, recordId)) ||
         (collectionName == 'payments' &&
           isValidPayment(request.resource.data) &&

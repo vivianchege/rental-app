@@ -286,6 +286,19 @@ const getPreviousMonthParts = (date = new Date()) => {
   return { month: previous.getMonth(), year: previous.getFullYear() };
 };
 
+const tenantWasPresentDuringCycle = (tenant, cycle) => {
+  const year = Number(cycle?.year);
+  const monthIndex = Number(cycle?.monthIndex);
+  if (!Number.isInteger(year) || !Number.isInteger(monthIndex) || monthIndex < 0 || monthIndex > 11) return true;
+
+  const cycleStart = new Date(year, monthIndex, 1).getTime();
+  const cycleEnd = new Date(year, monthIndex + 1, 1).getTime();
+  const joinedAt = Date.parse(tenant?.dateEntered || tenant?.createdAt || '');
+  const archivedAt = Date.parse(tenant?.archivedAt || '');
+  return (!Number.isFinite(joinedAt) || joinedAt < cycleEnd) &&
+    (!Number.isFinite(archivedAt) || archivedAt >= cycleStart);
+};
+
 const promiseTimeout = (promise, ms = 15000) => {
   return Promise.race([
     promise,
@@ -919,13 +932,14 @@ export default function App() {
           const profile = profileSnapshot?.exists() ? profileSnapshot.data() : {};
           const claimRole = normalizeRole(token.claims.role);
           const profileRole = normalizeRole(profile.role);
-          if (token.claims.role && profile.role && claimRole !== profileRole) {
+          const trustedLegacyRole = LEGACY_ROLE_BY_UID[currentUser.uid];
+          if (!trustedLegacyRole && token.claims.role && profile.role && claimRole !== profileRole) {
             await signOut(auth);
             setLoginError('Access denied: the account role settings do not match. Contact the landlord.');
             setLoading(false);
             return;
           }
-          const resolvedRole = claimRole || profileRole || LEGACY_ROLE_BY_UID[currentUser.uid];
+          const resolvedRole = trustedLegacyRole || claimRole || profileRole;
 
           if (!resolvedRole) throw new Error('Account permissions could not be verified.');
           if (resolvedRole === ROLES.MANAGER && profile.disabled === true) {
@@ -943,6 +957,7 @@ export default function App() {
           setUserProfile({
             ...profile,
             uid: currentUser.uid,
+            role: resolvedRole,
             workspaceId: LEGACY_ROLE_BY_UID[currentUser.uid] ? DEFAULT_WORKSPACE_ID : profile.workspaceId,
           });
           setRole(resolvedRole);
@@ -1087,9 +1102,26 @@ export default function App() {
   };
   const isHistoricalCycleView = Boolean(viewedCycle && viewedCycle.id !== activeCycle?.id);
   const viewedCycleTenantCycles = useMemo(() => {
-    const cycleBills = tenantCycles.filter(cycle => cycle.cycleId === viewedCycle?.id);
-    return sortRecordsByHouseNumber(cycleBills, houses, 'tenantName');
-  }, [tenantCycles, viewedCycle, houses]);
+    if (!viewedCycle) return [];
+    const cycleBills = tenantCycles.filter(cycle => cycle.cycleId === viewedCycle.id);
+    const billsByTenant = new Map(cycleBills.map(cycle => [cycle.tenantId, cycle]));
+    const missingTenantBills = tenants
+      .filter(tenant => tenantWasPresentDuringCycle(tenant, viewedCycle) && !billsByTenant.has(tenant.id))
+      .map(tenant => ({
+        id: tenantCycleDocumentId(tenant.id, viewedCycle.id),
+        tenantId: tenant.id,
+        cycleId: viewedCycle.id,
+        tenantName: tenant.name || 'Unnamed tenant',
+        houseId: tenant.houseId || '',
+        expectedRent: 0,
+        expectedWater: 0,
+        paidRent: 0,
+        paidWater: 0,
+        status: 'OPEN',
+        isMissingHistoricalCycleEntry: true,
+      }));
+    return sortRecordsByHouseNumber([...cycleBills, ...missingTenantBills], houses, 'tenantName');
+  }, [tenantCycles, tenants, viewedCycle, houses]);
   const viewedWaterTotals = viewedCycleTenantCycles.reduce((totals, bill) => {
     const billEntryRequired = isUnenteredBackfillBill(bill);
     const arrears = getTenantCycleArrears(bill);
@@ -1151,6 +1183,9 @@ export default function App() {
   const selectedTenantArrears = selectedTenantForDetails
     ? tenantArrearsById.get(selectedTenantForDetails.id) || { rent: 0, water: 0, total: 0, recordedMonths: 0 }
     : { rent: 0, water: 0, total: 0, recordedMonths: 0 };
+  const selectedTenantDepositArrears = Math.max(0, Number(selectedTenantForDetails?.depositArrears || 0));
+  const selectedTenantTotalArrears = selectedTenantArrears.total + selectedTenantDepositArrears;
+  const allTenantDepositArrears = activeTenants.reduce((total, tenant) => total + Math.max(0, Number(tenant.depositArrears || 0)), 0);
   const selectedTenantPaidTotals = selectedTenantForDetails
     ? tenantPaidTotalsById.get(selectedTenantForDetails.id) || { rentBilled: 0, waterBilled: 0, rentPaid: 0, waterPaid: 0 }
     : { rentBilled: 0, waterBilled: 0, rentPaid: 0, waterPaid: 0 };
@@ -1159,7 +1194,7 @@ export default function App() {
     ? houses.find(house => house.id === selectedTenantForDetails.houseId)
     : null;
   const selectedDetailRent = Number(selectedDetailHouse?.rent ?? selectedTenantForDetails?.expectedRent ?? 0);
-  const selectedDetailDeposit = selectedDetailRent;
+  const selectedDetailDeposit = Number(selectedTenantForDetails?.depositAmount ?? selectedDetailRent);
   const selectedNewTenantHouse = houses.find(house => house.id === newTenantHouseId);
   const selectedEditTenantHouse = houses.find(house => house.id === editTenantHouseId);
   const ledgerMonths = useMemo(() => {
@@ -1170,7 +1205,7 @@ export default function App() {
   const filteredBillingTenants = useMemo(() => {
     const normalizedSearch = tenantSearch.trim().toLowerCase();
     return activeTenants.filter(tenant => {
-      const hasArrears = Number(tenantArrearsById.get(tenant.id)?.total || 0) > 0;
+      const hasArrears = Number(tenantArrearsById.get(tenant.id)?.total || 0) + Math.max(0, Number(tenant.depositArrears || 0)) > 0;
       const isCleared = !hasArrears;
       const matchesSearch = !normalizedSearch || tenant.name?.toLowerCase().includes(normalizedSearch);
       const matchesStatus = tenantStatusFilter === 'ALL'
@@ -1481,13 +1516,14 @@ export default function App() {
       const profile = profileSnapshot?.exists() ? profileSnapshot.data() : {};
       const claimRole = normalizeRole(token.claims.role);
       const profileRole = normalizeRole(profile.role);
-      if (token.claims.role && profile.role && claimRole !== profileRole) {
+      const trustedLegacyRole = LEGACY_ROLE_BY_UID[result.user.uid];
+      if (!trustedLegacyRole && token.claims.role && profile.role && claimRole !== profileRole) {
         rejectedGoogleUserUid.current = result.user.uid;
         await signOut(auth);
         setLoginError('Access denied: the account role settings do not match. Contact the landlord.');
         return;
       }
-      const resolvedRole = claimRole || profileRole || LEGACY_ROLE_BY_UID[result.user.uid];
+      const resolvedRole = trustedLegacyRole || claimRole || profileRole;
       if (resolvedRole === ROLES.MANAGER && profile.disabled === true) {
         rejectedGoogleUserUid.current = result.user.uid;
         await signOut(auth);
@@ -1939,7 +1975,7 @@ export default function App() {
         const newTenant = {
           ...recordDefaults(),
           name, phone, contactPref,
-          houseId, expectedRent, depositAmount: expectedRent, paidRent: 0, paidWater: 0,
+          houseId, expectedRent, depositAmount: expectedRent, depositArrears: 0, paidRent: 0, paidWater: 0,
           status: 'ACTIVE', dateEntered: now, createdAt: now,
         };
         transaction.set(tenantRef, {
@@ -2007,6 +2043,7 @@ export default function App() {
             houseId: request.houseId,
             expectedRent,
             depositAmount: expectedRent,
+            depositArrears: 0,
             paidRent: 0,
             paidWater: 0,
             status: 'ACTIVE',
@@ -2077,13 +2114,32 @@ export default function App() {
         } else if (decision === 'APPROVED' && request.action === 'UPDATE_TENANT_BILL') {
           const cycleRef = documentRef('billingCycles', request.cycleId);
           const cycleTenantRef = documentRef('tenantCycles', tenantCycleDocumentId(request.tenantId, request.cycleId));
-          const [cycleSnapshot, cycleTenantSnapshot] = await Promise.all([
+          const tenantRef = documentRef('tenants', request.tenantId);
+          const [cycleSnapshot, cycleTenantSnapshot, tenantSnapshot] = await Promise.all([
             transaction.get(cycleRef),
             transaction.get(cycleTenantRef),
+            transaction.get(tenantRef),
           ]);
           if (!cycleSnapshot.exists() || cycleSnapshot.data().status !== 'CLOSED') throw new Error('This billing month is no longer closed. Refresh and review the request again.');
-          if (!cycleTenantSnapshot.exists()) throw new Error('This tenant bill no longer exists.');
-          const current = cycleTenantSnapshot.data();
+          if (!tenantSnapshot.exists()) throw new Error('This tenant record no longer exists.');
+          const tenant = tenantSnapshot.data();
+          if (tenant.name !== request.tenantName || String(tenant.houseId || '') !== String(request.houseId || '')) {
+            throw new Error('The tenant details changed after the manager submitted this request. Review the current tenant record first.');
+          }
+          const createsMissingBill = request.createHistoricalBill === true;
+          if (createsMissingBill && cycleTenantSnapshot.exists()) throw new Error('A bill was added after the manager submitted this request. Review the current bill before deciding.');
+          if (!createsMissingBill && !cycleTenantSnapshot.exists()) throw new Error('This tenant bill no longer exists. Refresh the month and review the request again.');
+          const current = cycleTenantSnapshot.exists() ? cycleTenantSnapshot.data() : {
+            tenantId: request.tenantId,
+            cycleId: request.cycleId,
+            tenantName: request.tenantName,
+            houseId: request.houseId,
+            expectedRent: 0,
+            expectedWater: 0,
+            paidRent: 0,
+            paidWater: 0,
+            status: 'OPEN',
+          };
           if (current.tenantId !== request.tenantId || current.cycleId !== request.cycleId || Number(current.expectedRent) !== Number(request.currentExpectedRent) || Number(current.expectedWater) !== Number(request.currentExpectedWater)) {
             throw new Error('The bill changed after the manager submitted this request. Review the latest bill before deciding.');
           }
@@ -2093,14 +2149,34 @@ export default function App() {
             throw new Error('The requested bill is lower than an amount already paid. Decline the request and ask for a corrected one.');
           }
           const updated = { ...current, expectedRent, expectedWater };
-          transaction.update(cycleTenantRef, {
+          const updatedBill = {
             expectedRent,
             expectedWater,
             chargesManuallyEntered: true,
             status: finalizeTenantCycle(updated).status,
             ...makeRecordMetadata(user, true),
+            workspaceId,
             updatedAt: now,
-          });
+          };
+          if (createsMissingBill) {
+            transaction.set(cycleTenantRef, {
+              ...recordDefaults(),
+              tenantId: request.tenantId,
+              cycleId: request.cycleId,
+              tenantName: request.tenantName,
+              houseId: request.houseId,
+              expectedRent,
+              expectedWater,
+              paidRent: 0,
+              paidWater: 0,
+              status: updatedBill.status,
+              chargesManuallyEntered: true,
+              createdAt: now,
+              updatedAt: now,
+            });
+          } else {
+            transaction.update(cycleTenantRef, updatedBill);
+          }
         } else if (decision === 'APPROVED') {
           throw new Error('This request type is not supported.');
         }
@@ -2176,6 +2252,7 @@ export default function App() {
         return;
       }
 
+      const depositArrears = parseMoney(formData.get('depositArrears'), { allowZero: true });
       const newHouseId = formData.get('houseId');
       const oldHouseId = selectedTenantForDetails.houseId;
       const targetHouseId = newHouseId || oldHouseId;
@@ -2215,7 +2292,7 @@ export default function App() {
         }
         transaction.update(tenantRef, {
           name, phone, contactPref,
-          expectedRent, depositAmount: expectedRent, houseId: targetHouseId,
+          expectedRent, depositArrears, depositAmount: Number(tenantSnapshot.data().depositAmount ?? expectedRent), houseId: targetHouseId,
           updatedBy: user.uid, updatedAt: now,
         });
         if (cycleTenantRef && cycleSnapshot?.exists()) {
@@ -2290,9 +2367,8 @@ export default function App() {
       }
       const paymentDateValue = formData.get('paymentDate');
       const paymentDate = new Date(`${paymentDateValue}T12:00:00`);
-      const paymentMonthKey = `${paymentCycle.year}-${String(Number(paymentCycle.monthIndex) + 1).padStart(2, '0')}`;
-      if (!paymentDateValue || Number.isNaN(paymentDate.getTime()) || getMonthKey(paymentDate) !== paymentMonthKey) {
-        throw new Error(`Choose a payment date within ${paymentCycle.month}.`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDateValue || '') || Number.isNaN(paymentDate.getTime()) || paymentDate.toISOString().slice(0, 10) !== paymentDateValue) {
+        throw new Error('Enter a valid date for when this payment was received.');
       }
       if (isLandlord && (!messageCode || messageCode === 'N/A')) {
         throw new Error('Enter the transaction reference before recording this payment.');
@@ -2355,6 +2431,7 @@ export default function App() {
             paidWater: updatedCycleTenant.paidWater,
             status: getCycleTenantStatus(updatedCycleTenant),
             updatedBy: user.uid,
+            lastPaymentId: paymentRef.id,
           });
           transaction.update(tenantRef, {
             paidRent: Number(currentTenant.paidRent || 0) + allocation.appliedRent,
@@ -2430,6 +2507,7 @@ export default function App() {
           paidWater: updatedCycleTenant.paidWater,
           status: getCycleTenantStatus(updatedCycleTenant),
           updatedBy: user.uid,
+          lastPaymentId: payment.id,
         });
         transaction.update(tenantRef, {
           paidRent: Number(currentTenant.paidRent || 0) + allocation.appliedRent,
@@ -2671,6 +2749,7 @@ export default function App() {
           currentExpectedWater: Number(cycleTenant.expectedWater || 0),
           requestedExpectedRent: expectedRent,
           requestedExpectedWater: expectedWater,
+          createHistoricalBill: cycleTenant.isMissingHistoricalCycleEntry === true,
           requestedByName: String(user.displayName || user.email || user.uid).slice(0, 120),
           requestedAt: new Date().toISOString(),
         };
@@ -2685,25 +2764,46 @@ export default function App() {
 
       const cycleRef = documentRef('billingCycles', cycleTenant.cycleId);
       const cycleTenantRef = documentRef('tenantCycles', cycleTenant.id);
+      const tenantRef = documentRef('tenants', cycleTenant.tenantId);
       await promiseTimeout(runTransaction(db, async (transaction) => {
-        const [cycleSnapshot, cycleTenantSnapshot] = await Promise.all([
+        const [cycleSnapshot, cycleTenantSnapshot, tenantSnapshot] = await Promise.all([
           transaction.get(cycleRef),
           transaction.get(cycleTenantRef),
+          transaction.get(tenantRef),
         ]);
         if (!cycleSnapshot.exists() || cycleSnapshot.data().status !== 'CLOSED') throw new Error('Historical bills can only be edited after the month is closed.');
-        if (!cycleTenantSnapshot.exists()) throw new Error('This tenant bill no longer exists. Refresh the page and try again.');
-        const current = cycleTenantSnapshot.data();
+        if (!tenantSnapshot.exists()) throw new Error('This tenant record no longer exists. Refresh the page and try again.');
+        const now = new Date().toISOString();
+        const tenantRecord = tenantSnapshot.data();
+        const current = cycleTenantSnapshot.exists() ? cycleTenantSnapshot.data() : {
+          ...recordDefaults(),
+          tenantId: cycleTenant.tenantId,
+          cycleId: cycleTenant.cycleId,
+          tenantName: String(tenantRecord.name || cycleTenant.tenantName || '').trim(),
+          houseId: String(cycleTenant.houseId || tenantRecord.houseId || ''),
+          expectedRent: 0,
+          expectedWater: 0,
+          paidRent: 0,
+          paidWater: 0,
+          status: 'OPEN',
+          createdAt: cycleSnapshot.data().closedAt || now,
+        };
+        if (!current.tenantName) throw new Error('This tenant has no saved name. Update the tenant details before entering the bill.');
         if (expectedRent < Number(current.paidRent || 0) || expectedWater < Number(current.paidWater || 0)) {
           throw new Error('A bill cannot be reduced below the amount already paid for that charge.');
         }
         const next = { ...current, expectedRent, expectedWater };
-        transaction.update(cycleTenantRef, {
+        const updatedBill = {
           expectedRent,
           expectedWater,
           chargesManuallyEntered: true,
           status: finalizeTenantCycle(next).status,
+          workspaceId,
           updatedBy: user.uid,
-        });
+          updatedAt: now,
+        };
+        if (cycleTenantSnapshot.exists()) transaction.update(cycleTenantRef, updatedBill);
+        else transaction.set(cycleTenantRef, { ...current, ...updatedBill });
       }), 10000);
       await recordAudit('HISTORICAL_BILL_UPDATED', 'tenant_cycle', cycleTenant.id, {
         cycleId: cycleTenant.cycleId, expectedRent, expectedWater,
@@ -2833,14 +2933,8 @@ export default function App() {
         throw new Error('A billing cycle already exists for that month. Select it from monthly history to edit or record payments.');
       }
 
-      const tenantHousing = activeTenants.map(tenant => ({
-        tenant,
-        house: houses.find(house => house.id === tenant.houseId),
-      }));
-      if (tenantHousing.some(({ house }) => !house)) {
-        throw new Error('Every active tenant needs an assigned property before a past month can be created.');
-      }
-      if (tenantHousing.length + 1 > 500) throw new Error('There are too many tenant records to create this past month in one safe operation.');
+      const historicalTenants = tenants.filter(tenant => tenantWasPresentDuringCycle(tenant, { year, monthIndex }));
+      if (historicalTenants.length + 1 > 500) throw new Error('There are too many tenant records to create this past month in one safe operation.');
 
       const month = String(monthIndex + 1).padStart(2, '0');
       const cycleId = `backfill-${year}-${month}`;
@@ -2862,7 +2956,7 @@ export default function App() {
       };
       const batch = writeBatch(db);
       batch.set(cycleRef, cycleData);
-      tenantHousing.forEach(({ tenant }) => {
+      historicalTenants.forEach(tenant => {
         const cycleTenant = {
           tenantId: tenant.id,
           cycleId,
@@ -4047,7 +4141,7 @@ export default function App() {
                       {sortedTenants.map(tenant => {
                         const house = houses.find(h => h.id === tenant.houseId);
                         const allMonthArrears = tenantArrearsById.get(tenant.id) || { rent: 0, water: 0, total: 0 };
-                        const allMonthBalance = Number(allMonthArrears.total || 0);
+                        const allMonthBalance = Number(allMonthArrears.total || 0) + Math.max(0, Number(tenant.depositArrears || 0));
                         const owesMoney = allMonthBalance > 0;
                         return (
                           <tr key={tenant.id} className={`transition cursor-pointer ${theme === 'dark' ? 'hover:bg-slate-950/40' : 'hover:bg-[#FDFBF7]'}`} onClick={() => setSelectedTenantForDetails(tenant)}>
@@ -4092,11 +4186,12 @@ export default function App() {
                   </div>
                 </div>
 
-                <section className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4" aria-label="Tenant arrears and water payments across entered billing months">
+                <section className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5" aria-label="Tenant arrears and water payments across entered billing months">
                   {[
                     ['Rent arrears · entered bills', allTenantArrears.rent],
                     ['Water arrears · entered bills', allTenantArrears.water],
-                    ['Total arrears · entered bills', allTenantArrears.total],
+                    ['Deposit arrears · landlord entered', allTenantDepositArrears],
+                    ['Total arrears · rent, water, deposit', allTenantArrears.total + allTenantDepositArrears],
                     ['Water paid · active tenants · all bills', allTenantWaterPaid],
                   ].map(([label, amount]) => (
                     <div key={label} className={`rounded-xl border p-4 ${theme === 'dark' ? 'border-[#383838] bg-[#1f1f1f]' : 'border-[#e7e1d7] bg-[#fffdf9]'}`}>
@@ -4178,7 +4273,7 @@ export default function App() {
                       const rentBal = Number(cycleTenant?.expectedRent || 0) - Number(cycleTenant?.paidRent || 0);
                       const waterBal = Number(cycleTenant?.expectedWater || 0) - Number(cycleTenant?.paidWater || 0);
                       const allMonthArrears = tenantArrearsById.get(tenant.id) || { rent: 0, water: 0, total: 0 };
-                      const allMonthBalance = Number(allMonthArrears.total || 0);
+                      const allMonthBalance = Number(allMonthArrears.total || 0) + Math.max(0, Number(tenant.depositArrears || 0));
                       const allMonthWaterPaid = Number(tenantPaidTotalsById.get(tenant.id)?.waterPaid || 0);
                       const tenantRepairs = repairs.filter(r => r.houseId === tenant.houseId && r.status === 'OPEN');
                       const pendingPayments = activeCycle ? payments.filter(p => p.tenantId === tenant.id && p.status === 'PENDING' && p.cycleId === activeCycle.id) : [];
@@ -4796,7 +4891,7 @@ export default function App() {
               <h3 className="text-xl font-bold">Edit Tenant Details</h3>
               <button onClick={() => closeAnyModal(setIsEditTenantModalOpen)} className={`p-2 rounded-full ${theme === 'dark' ? 'hover:bg-white/5 text-gray-400 hover:text-white' : 'hover:bg-black/5 text-gray-500 hover:text-gray-900'}`}><X/></button>
             </div>
-            <form onSubmit={handleEditTenant} className="space-y-4">
+            <form key={selectedTenantForDetails.id} onSubmit={handleEditTenant} className="space-y-4">
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Full Name</label>
                 <input required name="name" defaultValue={selectedTenantForDetails.name} className={`w-full border rounded-xl p-3 outline-none focus:ring-2 focus:ring-gray-800 dark:focus:ring-gray-500 font-medium text-sm transition-all ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
@@ -4825,17 +4920,22 @@ export default function App() {
                     <option>SMS Text</option><option>Phone Call</option><option>Face-to-Face</option>
                   </select>
                 </div>
-                <div className={`col-span-2 grid grid-cols-2 gap-3 rounded-xl border p-4 ${theme === 'dark' ? 'border-slate-800 bg-slate-950' : 'border-[#E8DFCE] bg-[#F4EFE6]'}`}>
-                  <div>
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500">Monthly rent target</p>
-                    <p className="mt-1 font-mono text-lg font-bold">{formatKes(selectedEditTenantHouse?.rent ?? selectedTenantForDetails.expectedRent ?? 0)}</p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500">Security deposit (one month)</p>
-                    <p className="mt-1 font-mono text-lg font-bold">{formatKes(selectedEditTenantHouse?.rent ?? selectedTenantForDetails.expectedRent ?? 0)}</p>
-                  </div>
-                  <p className="col-span-2 text-xs text-gray-500">The rent target and deposit are tied to the selected unit. Set each tenant’s water share separately for the active billing month.</p>
+                <div className={`col-span-2 rounded-xl border p-4 ${theme === 'dark' ? 'border-slate-800 bg-slate-950' : 'border-[#E8DFCE] bg-[#F4EFE6]'}`}>
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500">Monthly rent target</p>
+                  <p className="mt-1 font-mono text-lg font-bold">{formatKes(selectedEditTenantHouse?.rent ?? selectedTenantForDetails.expectedRent ?? 0)}</p>
                 </div>
+                {isLandlord ? (
+                  <div className="col-span-2">
+                    <label htmlFor="tenant-deposit-arrears" className="mb-2 block text-xs font-bold uppercase tracking-wider text-gray-500">Deposit still owed (KES)</label>
+                    <input id="tenant-deposit-arrears" required name="depositArrears" type="number" min="0" step="0.01" defaultValue={selectedTenantForDetails.depositArrears ?? 0} className={`w-full rounded-xl border p-3 text-sm font-semibold outline-none focus:ring-2 focus:ring-gray-800 dark:focus:ring-gray-500 ${theme === 'dark' ? 'border-slate-800 bg-slate-950 text-white' : 'border-[#DCD4C6] bg-[#F4EFE6] text-gray-900'}`} />
+                    <p className="mt-1.5 text-xs text-gray-500">Enter the unpaid security deposit balance. Reduce it as it is paid; it stays separate from rent and water.</p>
+                  </div>
+                ) : (
+                  <div className={`col-span-2 rounded-xl border p-4 ${theme === 'dark' ? 'border-slate-800 bg-slate-950' : 'border-[#E8DFCE] bg-[#F4EFE6]'}`}>
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500">Security deposit</p>
+                    <p className="mt-1 font-mono text-lg font-bold">{formatKes(selectedDetailDeposit)}</p>
+                  </div>
+                )}
               </div>
               <button type="submit" disabled={isProcessing} className="w-full bg-gray-800 hover:bg-gray-900 text-white font-bold py-3.5 rounded-xl mt-6 flex items-center justify-center gap-2 disabled:opacity-50 transition-all shadow-md hover:shadow-lg">
                  {isProcessing ? 'Updating...' : 'Save Changes'}
@@ -4868,8 +4968,9 @@ export default function App() {
                 {!isLandlord && <p className="mt-1.5 text-xs text-gray-500">If the reference is unavailable, leave this blank. The landlord must enter it before confirming the payment.</p>}
               </div>
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Payment Date</label>
-                <input required name="paymentDate" type="date" defaultValue={selectedPaymentCycle?.status === 'CLOSED' ? `${selectedPaymentCycle.year}-${String(Number(selectedPaymentCycle.monthIndex) + 1).padStart(2, '0')}-01` : new Date().toISOString().slice(0, 10)} className={`w-full border rounded-xl p-3 text-sm outline-none focus:ring-2 focus:ring-gray-800 dark:focus:ring-gray-500 ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
+                <label className="mb-2 block text-xs font-bold uppercase tracking-wider text-gray-500">Actual Payment Date</label>
+                <input required name="paymentDate" type="date" defaultValue={new Date().toISOString().slice(0, 10)} className={`w-full border rounded-xl p-3 text-sm outline-none focus:ring-2 focus:ring-gray-800 dark:focus:ring-gray-500 ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
+                <p className="mt-1 text-xs text-gray-500">This can be later than the month being paid. The billing month remains linked to this payment.</p>
               </div>
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Amount Paid (KES)</label>
@@ -5092,8 +5193,9 @@ export default function App() {
                   <p className="font-mono text-lg font-black">{formatKes(selectedDetailRent)}</p>
                 </div>
                 <div className={`p-4 rounded-2xl border ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
-                  <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1.5">Security Deposit (one month)</p>
+                  <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1.5">Security Deposit</p>
                   <p className="font-mono text-lg font-black">{formatKes(selectedDetailDeposit)}</p>
+                  <p className="mt-1 text-xs text-gray-500">Unpaid balance: {formatKes(selectedTenantDepositArrears)}</p>
                 </div>
                 <div className={`p-4 rounded-2xl border ${theme === 'dark' ? 'bg-slate-950 border-slate-800' : 'bg-[#F4EFE6] border-[#E8DFCE]'}`}>
                   <p className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1.5">Tenant Status</p>
@@ -5103,11 +5205,12 @@ export default function App() {
 
               <div>
                 <h4 className={`font-extrabold text-lg mb-3 border-b pb-3 ${theme === 'dark' ? 'border-slate-800' : 'border-[#DCD4C6]'}`}>Outstanding Balance · Entered Bills</h4>
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   {[
                     ['Rent Arrears', selectedTenantArrears.rent],
                     ['Water Arrears', selectedTenantArrears.water],
-                    ['Total Owed', selectedTenantArrears.total],
+                    ['Deposit Arrears', selectedTenantDepositArrears],
+                    ['Total Owed', selectedTenantTotalArrears],
                   ].map(([label, amount]) => (
                     <div key={label} className={`min-w-0 rounded-xl border p-3 ${theme === 'dark' ? 'border-slate-800 bg-slate-950' : 'border-[#E8DFCE] bg-[#F4EFE6]'}`}>
                       <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500">{label}</p>
@@ -5115,7 +5218,7 @@ export default function App() {
                     </div>
                   ))}
                 </div>
-                <p className="mt-2 text-xs text-gray-500">Only entered monthly bills count toward arrears ({selectedTenantArrears.recordedMonths} entered bills). Missing or unentered past months are excluded. Rent follows the named month; water is for the month before it.</p>
+                <p className="mt-2 text-xs text-gray-500">Rent and water totals use entered monthly bills ({selectedTenantArrears.recordedMonths} entered bills). Deposit arrears are entered separately by the landlord. Missing or unentered monthly bills are excluded.</p>
                 <div className={`mt-3 grid grid-cols-2 gap-3 rounded-xl border p-3 text-xs ${theme === 'dark' ? 'border-slate-800 bg-slate-950' : 'border-[#E8DFCE] bg-[#F4EFE6]'}`}>
                   <div><span className="block text-gray-500">Rent paid · all recorded months</span><strong className="mt-1 block font-mono">{formatKes(selectedTenantPaidTotals.rentPaid)}</strong></div>
                   <div><span className="block text-gray-500">Water paid · all recorded months</span><strong className="mt-1 block font-mono">{formatKes(selectedTenantPaidTotals.waterPaid)}</strong></div>
