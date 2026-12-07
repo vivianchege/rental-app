@@ -2445,7 +2445,7 @@ export default function App() {
 
       closeAnyModal(setIsPaymentModalOpen);
       setSelectedTenant(null);
-    } catch (err) { setModalError(err.message); } finally { setIsProcessing(false); }
+    } catch (err) { setModalError(describeActionError(err, 'recording this payment')); } finally { setIsProcessing(false); }
   };
 
   const handleConfirmPayment = async (payment, referenceInput) => {
@@ -4631,8 +4631,8 @@ export default function App() {
 
       {/* ================= STRICT MODALS ================= */}
       
-      {modalError && (
-        <div className="fixed top-4 right-4 bg-rose-600 text-white p-4 rounded-2xl shadow-2xl z-100 flex items-center gap-3 animate-in fade-in slide-in-from-top-4 max-w-sm">
+      {modalError && !isPaymentModalOpen && !isCycleChargeModalOpen && (
+        <div role="alert" aria-live="assertive" className="fixed right-4 top-4 z-[200] flex max-h-[calc(100vh-2rem)] max-w-sm items-start gap-3 overflow-y-auto rounded-2xl bg-rose-700 p-4 text-white shadow-2xl animate-in fade-in slide-in-from-top-4">
           <AlertCircle size={24}/>
           <div className="flex-1">
             <p className="text-sm font-bold">Operation Issue</p>
@@ -4643,7 +4643,7 @@ export default function App() {
       )}
 
       {toastMessage && (
-        <div role="status" className="fixed right-4 top-4 z-100 flex max-w-sm items-center gap-3 rounded-xl bg-emerald-700 px-4 py-3 text-sm font-bold text-white shadow-xl">
+        <div role="status" className="fixed right-4 top-4 z-[200] flex max-w-sm items-center gap-3 rounded-xl bg-emerald-700 px-4 py-3 text-sm font-bold text-white shadow-xl">
           <CheckCircle2 size={19} />
           <span>{toastMessage}</span>
           <button type="button" aria-label="Dismiss notification" onClick={() => setToastMessage('')} className="ml-2 rounded p-1 hover:bg-white/10"><X size={16} /></button>
@@ -4714,7 +4714,7 @@ export default function App() {
 
       {isCycleChargeModalOpen && selectedTenantCycleForEdit && (
         <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 p-4" onClick={() => !isProcessing && setIsCycleChargeModalOpen(false)}>
-          <div role="dialog" aria-modal="true" aria-labelledby="historical-bill-title" className={`app-enter w-full max-w-md rounded-2xl border p-6 shadow-2xl ${theme === 'dark' ? 'border-[#383838] bg-[#1f1f1f] text-white' : 'border-[#e7e1d7] bg-[#fffdf9] text-gray-900'}`} onClick={e => e.stopPropagation()}>
+          <div role="dialog" aria-modal="true" aria-labelledby="historical-bill-title" className={`app-enter max-h-[calc(100vh-2rem)] w-full max-w-md overflow-y-auto rounded-2xl border p-6 shadow-2xl ${theme === 'dark' ? 'border-[#383838] bg-[#1f1f1f] text-white' : 'border-[#e7e1d7] bg-[#fffdf9] text-gray-900'}`} onClick={e => e.stopPropagation()}>
             <div className="mb-5 flex items-center justify-between">
               <div>
                 <h3 id="historical-bill-title" className="text-xl font-semibold">{isLandlord ? 'Edit past month bill' : 'Request past month bill correction'}</h3>
@@ -4726,7 +4726,7 @@ export default function App() {
               <button type="button" disabled={isProcessing} onClick={() => setIsCycleChargeModalOpen(false)} className="rounded-lg p-2 text-gray-500 hover:bg-black/5 disabled:opacity-50" aria-label="Close dialog"><X size={20}/></button>
             </div>
             <form key={selectedTenantCycleForEdit.id} onSubmit={handleUpdateClosedCycleCharges} className="space-y-4">
-              {modalError && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{modalError}</p>}
+              {modalError && <p role="alert" aria-live="assertive" className={`rounded-lg border p-3 text-sm font-medium ${theme === 'dark' ? 'border-rose-800 bg-rose-950/50 text-rose-200' : 'border-rose-200 bg-rose-50 text-rose-700'}`}>{modalError}</p>}
               {isUnenteredBackfillBill(selectedTenantCycleForEdit) && <p className={`rounded-lg border p-3 text-sm ${theme === 'dark' ? 'border-amber-800 bg-amber-950/40 text-amber-200' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>This past bill has not been entered and is excluded from arrears. Enter the confirmed rent and water amounts; saving as landlord will add them to the tenant’s totals.</p>}
               <div>
                 <label htmlFor="historical-rent" className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-gray-500">Rent billed (KES)</label>
@@ -4947,9 +4947,9 @@ export default function App() {
 
       {isPaymentModalOpen && selectedTenant && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-60 backdrop-blur-sm transition-opacity" onClick={() => closeAnyModal(setIsPaymentModalOpen)}>
-          <div className={`rounded-3xl w-full max-w-md p-7 shadow-2xl animate-in fade-in zoom-in-95 duration-200 ${theme === 'dark' ? 'bg-slate-900 border border-slate-800 text-white' : 'bg-[#FDFBF7] border border-[#E8DFCE] text-gray-900'}`} onClick={e => e.stopPropagation()}>
+          <div role="dialog" aria-modal="true" aria-labelledby="payment-dialog-title" className={`max-h-[calc(100vh-2rem)] w-full max-w-md overflow-y-auto rounded-3xl p-7 shadow-2xl animate-in fade-in zoom-in-95 duration-200 ${theme === 'dark' ? 'bg-slate-900 border border-slate-800 text-white' : 'bg-[#FDFBF7] border border-[#E8DFCE] text-gray-900'}`} onClick={e => e.stopPropagation()}>
             <div className="flex justify-between items-center mb-6">
-              <h3 className="text-xl font-bold">Log Payment</h3>
+              <h3 id="payment-dialog-title" className="text-xl font-bold">Log Payment</h3>
               <button onClick={() => closeAnyModal(setIsPaymentModalOpen)} className={`p-2 rounded-full ${theme === 'dark' ? 'hover:bg-white/5 text-gray-400 hover:text-white' : 'hover:bg-black/5 text-gray-500 hover:text-gray-900'}`}><X/></button>
             </div>
             
@@ -4962,6 +4962,7 @@ export default function App() {
             </div>
             
             <form onSubmit={handleLogPayment} className="space-y-5">
+              {modalError && <div role="alert" aria-live="assertive" className={`flex items-start gap-2 rounded-xl border p-3 text-sm font-medium ${theme === 'dark' ? 'border-rose-800 bg-rose-950/50 text-rose-200' : 'border-rose-200 bg-rose-50 text-rose-700'}`}><AlertCircle size={18} className="mt-0.5 shrink-0"/><p>{modalError}</p></div>}
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Transaction Ref / Code</label>
                 <input required={isLandlord} name="messageCode" type="text" placeholder="e.g. QKX2T1..." className={`w-full border rounded-xl p-3 outline-none focus:ring-2 focus:ring-gray-800 dark:focus:ring-gray-500 font-mono uppercase font-bold transition-all ${theme === 'dark' ? 'bg-slate-950 border-slate-800 text-white' : 'bg-[#F4EFE6] border-[#DCD4C6] text-gray-900'}`} />
