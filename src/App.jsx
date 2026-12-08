@@ -286,19 +286,6 @@ const getPreviousMonthParts = (date = new Date()) => {
   return { month: previous.getMonth(), year: previous.getFullYear() };
 };
 
-const tenantWasPresentDuringCycle = (tenant, cycle) => {
-  const year = Number(cycle?.year);
-  const monthIndex = Number(cycle?.monthIndex);
-  if (!Number.isInteger(year) || !Number.isInteger(monthIndex) || monthIndex < 0 || monthIndex > 11) return true;
-
-  const cycleStart = new Date(year, monthIndex, 1).getTime();
-  const cycleEnd = new Date(year, monthIndex + 1, 1).getTime();
-  const joinedAt = Date.parse(tenant?.dateEntered || tenant?.createdAt || '');
-  const archivedAt = Date.parse(tenant?.archivedAt || '');
-  return (!Number.isFinite(joinedAt) || joinedAt < cycleEnd) &&
-    (!Number.isFinite(archivedAt) || archivedAt >= cycleStart);
-};
-
 const promiseTimeout = (promise, ms = 15000) => {
   return Promise.race([
     promise,
@@ -307,6 +294,10 @@ const promiseTimeout = (promise, ms = 15000) => {
 };
 
 const describeActionError = (error, action) => {
+  const errorCode = String(error?.code || '').replace(/^firestore\//, '').toLowerCase();
+  if (errorCode === 'resource-exhausted' || /\bquota exceeded\b/i.test(error?.message || '')) {
+    return `Firestore rejected ${action} because the project quota or database capacity is exhausted. Check Firebase Console → Firestore Database → Usage. If the daily free quota was reached, it resets around midnight Pacific; otherwise wait briefly and retry once.`;
+  }
   const isPermissionDenied = error?.code === 'permission-denied' ||
     /missing or insufficient permissions/i.test(error?.message || '');
   if (isPermissionDenied) {
@@ -1117,10 +1108,15 @@ export default function App() {
   const isHistoricalCycleView = Boolean(viewedCycle && viewedCycle.id !== activeCycle?.id);
   const viewedCycleTenantCycles = useMemo(() => {
     if (!viewedCycle) return [];
-    const cycleBills = tenantCycles.filter(cycle => cycle.cycleId === viewedCycle.id);
+    const cycleBills = deduplicateTenantCycleRecords(
+      tenantCycles.filter(cycle => cycle.cycleId === viewedCycle.id)
+    );
     const billsByTenant = new Map(cycleBills.map(cycle => [cycle.tenantId, cycle]));
+    // Keep every tenant visible in every listed month. Missing rows are marked
+    // as unentered placeholders, so they remain out of arrears until a bill is
+    // explicitly saved for that tenant and month.
     const missingTenantBills = tenants
-      .filter(tenant => tenantWasPresentDuringCycle(tenant, viewedCycle) && !billsByTenant.has(tenant.id))
+      .filter(tenant => !billsByTenant.has(tenant.id))
       .map(tenant => ({
         id: tenantCycleDocumentId(tenant.id, viewedCycle.id),
         tenantId: tenant.id,
@@ -3008,7 +3004,9 @@ export default function App() {
         throw new Error('A billing cycle already exists for that month. Select it from monthly history to edit or record payments.');
       }
 
-      const historicalTenants = tenants.filter(tenant => tenantWasPresentDuringCycle(tenant, { year, monthIndex }));
+      // Seed an unentered row for every tenant record so the past-month page
+      // always offers a place to enter confirmed historical charges.
+      const historicalTenants = tenants;
       if (historicalTenants.length + 1 > 500) throw new Error('There are too many tenant records to create this past month in one safe operation.');
 
       const month = String(monthIndex + 1).padStart(2, '0');
@@ -4334,12 +4332,13 @@ export default function App() {
                 <section className={`rounded-2xl border p-4 ${theme === 'dark' ? 'border-[#383838] bg-[#1f1f1f]' : 'border-[#e7e1d7] bg-[#fffdf9]'}`} aria-labelledby="billing-month-heading">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div><h3 id="billing-month-heading" className={`font-semibold ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}>Billing month</h3><p className="mt-1 text-sm text-gray-500">Rent is for {viewedCycle?.month || 'the selected month'}; water is for {viewedWaterPeriod?.label || 'the previous month'}.</p></div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <label className="sr-only" htmlFor="billing-month-select">Choose billing month</label>
                       <select id="billing-month-select" value={selectedDashboardCycleId === 'ACTIVE' && !activeCycle ? 'NONE' : selectedDashboardCycleId} onChange={event => selectBillingCycleView(event.target.value)} className={`max-w-64 rounded-lg border px-3 py-2.5 text-sm font-semibold ${theme === 'dark' ? 'border-[#505050] bg-[#111111] text-white' : 'border-[#d8d2c8] bg-white text-gray-900'}`}>
                         {activeCycle ? <option value="ACTIVE">{activeCycle.month} · Current month</option> : <option value="NONE">No current billing month</option>}
                         {billingCycles.filter(cycle => cycle.status === 'CLOSED').map(cycle => <option key={cycle.id} value={cycle.id}>{cycle.month} · Past month</option>)}
                       </select>
+                      {isLandlord && <button type="button" onClick={() => { setModalError(''); setIsBackfillCycleModalOpen(true); }} disabled={isProcessing} className={`rounded-lg border px-3 py-2.5 text-sm font-semibold disabled:opacity-50 ${theme === 'dark' ? 'border-[#505050] text-slate-200 hover:bg-[#292929]' : 'border-[#d8d2c8] text-[#34483b] hover:bg-white'}`}>Add past month</button>}
                       {isHistoricalCycleView && <button type="button" onClick={() => selectBillingCycleView('ACTIVE')} disabled={!activeCycle} className={`rounded-lg border px-3 py-2.5 text-sm font-semibold disabled:opacity-40 ${theme === 'dark' ? 'border-[#505050] text-slate-200 hover:bg-[#292929]' : 'border-[#d8d2c8] text-gray-700 hover:bg-white'}`}>Current month</button>}
                     </div>
                   </div>
@@ -4361,7 +4360,7 @@ export default function App() {
                 </section>}
 
                 {isHistoricalCycleView && viewedCycle && <section className={`overflow-hidden rounded-2xl border ${theme === 'dark' ? 'border-[#383838] bg-[#1c1c1c]' : 'border-[#e7e1d7] bg-[#fffdf9]'}`}>
-                  <div className="border-b border-inherit p-5"><h3 className={`font-semibold ${theme === 'dark' ? 'text-white' : 'text-[#26332d]'}`}>{viewedCycle.month} tenant bills and payment progress</h3><p className="mt-1 text-sm text-gray-500">Rent is billed for {viewedCycle.month}; water is billed for {viewedWaterPeriod?.label || 'the previous month'}. {isLandlord ? 'Only this cycle’s bill and payment actions will update these records.' : role === ROLES.MANAGER ? 'Managers can ask the landlord to approve a past-cycle bill correction.' : 'Past-cycle bills are read-only.'}</p></div>
+                  <div className="border-b border-inherit p-5"><h3 className={`font-semibold ${theme === 'dark' ? 'text-white' : 'text-[#26332d]'}`}>{viewedCycle.month} tenant bills and payment progress</h3><p className="mt-1 text-sm text-gray-500">All tenant records are listed for this month. “Bill not entered” rows are placeholders and do not add arrears until you save confirmed charges. Rent is billed for {viewedCycle.month}; water is billed for {viewedWaterPeriod?.label || 'the previous month'}. {isLandlord ? 'Only this cycle’s bill and payment actions will update these records.' : role === ROLES.MANAGER ? 'Managers can ask the landlord to approve a past-cycle bill correction.' : 'Past-cycle bills are read-only.'}</p></div>
                   <div className="overflow-x-auto"><table className="w-full min-w-[680px] text-left text-sm">
                     <thead className={theme === 'dark' ? 'bg-[#242424] text-gray-400' : 'bg-[#f1eee7] text-gray-500'}><tr><th className="p-3">Tenant</th><th className="p-3">Unit</th><th className="p-3">Rent billed / paid</th><th className="p-3">Water · {viewedWaterPeriod?.label || 'prior month'} billed / paid</th><th className="p-3">Status</th>{(isLandlord || role === ROLES.MANAGER) && <th className="p-3">Actions</th>}</tr></thead>
                     <tbody className="divide-y divide-inherit">{viewedCycleTenantCycles.length === 0 && <tr><td colSpan={isLandlord || role === ROLES.MANAGER ? 6 : 5} className="p-7 text-center text-gray-500">No tenant bills were recorded for this month.</td></tr>}

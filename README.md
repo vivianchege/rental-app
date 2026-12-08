@@ -96,9 +96,9 @@ The package name is `ke.co.houseapprentals`. Both builds support Android 7.0+ (A
 
 ### Download
 
-- Current release: **v1.7.0**. Managers can enter or correct rent and water bills for the open month, while closed-month edits remain landlord-only. Landlords can correct pending payment details and must add a unique transaction reference before confirming; confirmed amounts and rent/water allocations update together. Navigation now has phone, compact laptop/tablet, and desktop layouts, and changing sections closes an open tenant/detail dialog.
-- [Android 10 and newer](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.7.0-Android-10-plus.apk)
-- [Android 7–9, including Galaxy S8](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.7.0-Android-7-to-9.apk)
+- Current release: **v1.7.1**. Every tenant is listed for every available past billing month, including tenants whose bills were paid or not entered yet. Unentered placeholder bills do not add arrears until confirmed charges are saved. Landlords can add additional past months directly from Rent & Payments. This release also includes v1.7.0's manager billing, landlord payment review, and responsive layout improvements.
+- [Android 10 and newer](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.7.1-Android-10-plus.apk)
+- [Android 7–9, including Galaxy S8](https://github.com/vivianchege/rental-app/releases/latest/download/Ruiru-Rentals-1.7.1-Android-7-to-9.apk)
 
 The Android 7–9 variant was previously smoke-tested on an Android 9 Samsung SM-J337A handset. Record a fresh device smoke check for each release before describing it as verified on a physical phone.
 
